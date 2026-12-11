@@ -13,3 +13,4 @@
 brew 'dasel'        # JSON, YAML, TOML, XML, CSV — one selector syntax
 brew 'jq'           # JSON
 brew 'yq'           # mikefarah's Go yq: YAML, JSON, XML, CSV, properties
+brew 'cmark-gfm'    # GitHub's Markdown parser
