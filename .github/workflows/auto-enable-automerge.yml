@@ -1,80 +1,146 @@
-# Template for /gh-repo-setup-pr-automation. Rendered into the target
-# repo at .github/workflows/auto-enable-automerge.yml.
+# Template rendered by this repo's converger (src/converge/render.ts's
+# renderPrAutomationTemplate) into the target repo at
+# .github/workflows/auto-enable-automerge.yml.
 #
-# Placeholders (see the github-setup plugin payload README for the convention):
+# Placeholders, each substituted by renderPrAutomationTemplate:
 #   main   default branch PRs target (e.g. main)
 #   thevoskamps-pr-automations         GitHub App slug used for automation
-#   AUTOMERGE_APP_ID    repo secret holding the App ID
-#                        (e.g. AUTOMERGE_APP_ID)
-#   AUTOMERGE_APP_PRIVATE_KEY  repo secret holding the App private key
-#                        (e.g. AUTOMERGE_APP_PRIVATE_KEY)
+#   AUTOMERGE_APP_CLIENT_ID  ORG secret, visible to all repositories,
+#                        holding the App Client ID, present in BOTH the
+#                        Actions and the Dependabot secret store
+#                        (e.g. AUTOMERGE_APP_CLIENT_ID)
+#   AUTOMERGE_APP_PRIVATE_KEY  ORG secret, provisioned exactly like
+#                        AUTOMERGE_APP_CLIENT_ID above, holding the App
+#                        private key (e.g. AUTOMERGE_APP_PRIVATE_KEY)
 #   MERGE     GraphQL merge method: MERGE | SQUASH | REBASE
 #   do-not-merge  label that opts a PR out of automation
 name: auto-enable-automerge
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review]
+    # ready_for_review is silently swallowed by GitHub when the PR is
+    # CONFLICTING/DIRTY at the moment it goes ready: `pull_request` runs
+    # against the PR's test-merge commit, and GitHub does not create a
+    # run at all for a conflicting PR
+    # (https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows).
+    # A PR that was marked ready while conflicting therefore never
+    # re-enables auto-merge from ready_for_review alone. synchronize is
+    # the re-arm path: once the author pushes a conflict resolution, the
+    # push fires synchronize (not ready_for_review), and the
+    # `draft == false` job guard plus the enable-automerge job's
+    # autoMergeRequest.enabledAt idempotency pre-check make every other
+    # synchronize (draft or already-enabled) a cheap no-op.
+    types: [opened, reopened, ready_for_review, synchronize]
     branches: [main]
 
-# Enable auto-merge on every PR to main so the PR merges
-# automatically once required checks + approvals are green. The merge
-# commit subject is set via the GraphQL enablePullRequestAutoMerge
-# mutation's commitHeadline / commitBody so it follows the convention:
-#   "Merge PR: <PR title> (#<num>)"
-# with the PR body as the commit body.
+# ONE JOB, ON ONE EVENT (issue #77). This workflow used to carry a
+# second job, `dependabot-rest-merge`, on `workflow_run` /
+# `workflow_dispatch` / a daily `schedule`. That job fired on the SAME
+# workflow_run event as auto-rebase-prs.yml's rebase sweep and did the
+# complementary half of the same work -- rebase, then merge -- so one
+# logical sweep cost two billable jobs: 699 billable minutes for 148
+# minutes of real work in a measured 3.7-day window. It now lives as a
+# step of auto-rebase-prs.yml's single job, which also removes the race
+# where a merge sweep evaluated a head the rebase sweep was mid-rewrite
+# of. See that workflow's header for the moved pass and its security
+# boundary.
 #
-# Skip rules:
-#   - Draft PRs (handled both by the event filter and an explicit check).
-#   - PRs labelled "do-not-merge" (escape hatch for humans).
-#   - PRs that already have auto-merge enabled (idempotency guard).
+# The two workflows were NOT collapsed into one FILE: the converger has
+# no delete-a-file path, so retiring a rendered workflow would leave an
+# orphan copy running, and billing, on every managed repo. The split is
+# now by EVENT instead: everything `pull_request` stays here, everything
+# the sweep does happens there.
 #
-# Auth: this workflow MUST run as the GitHub App "thevoskamps-pr-automations", not as
-# the default GITHUB_TOKEN. The default token integration cannot call
-# enablePullRequestAutoMerge -- it returns
-# "FORBIDDEN: Resource not accessible by integration".
+# WHAT REMAINS HERE: enable-automerge -- runs on pull_request
+# opened/reopened/ready_for_review/synchronize. Enables GitHub's native
+# auto-merge on every PR to main so the PR merges
+# automatically once required checks + approvals are green. This is the
+# path for HUMAN PRs: native auto-merge waits for the full ruleset
+# (review + code-owner + status checks) to be genuinely satisfied, so a
+# human change to a code-owned path still needs its code-owner. A
+# Dependabot PR on a code-owned path cannot merge by this path (native
+# `--auto` does not engage the App's bypass actor); that is exactly what
+# the moved REST-merge pass is for.
 #
-# The workflow consumes two repo secrets: AUTOMERGE_APP_ID and
-# AUTOMERGE_APP_PRIVATE_KEY. A short-lived installation token is
-# minted at runtime by actions/create-github-app-token, which signs a
+# Auth: this job MUST run as the GitHub App "thevoskamps-pr-automations", not the
+# default GITHUB_TOKEN. The default token integration cannot call
+# enablePullRequestAutoMerge ("FORBIDDEN: Resource not accessible by
+# integration").
+#
+# The workflow consumes two secrets, AUTOMERGE_APP_CLIENT_ID and
+# AUTOMERGE_APP_PRIVATE_KEY. A short-lived installation token is minted
+# at workflow runtime by actions/create-github-app-token, which signs a
 # JWT with the private key and exchanges it for an installation access
-# token. There is no long-lived "App token" to store; the canonical
-# pattern is App ID + private key in repo secrets, token minted per-run.
-# /gh-repo-setup-pr-automation seeds the two secrets. Without them,
-# actions/create-github-app-token fails fast with a clear error -- the
-# intended behaviour. Do NOT fall back to GITHUB_TOKEN.
-
-# Serialize runs per PR so close-spaced events (e.g. opened followed
-# quickly by ready_for_review) do not race on the GraphQL mutation.
-# cancel-in-progress: false so each event is processed in order; the
-# idempotency guard below makes the second run a no-op when auto-merge
-# is already enabled.
+# token via the App's installation endpoint. There is no long-lived "App
+# token" to store; the canonical pattern is App Client ID + private key
+# in secrets, token minted per-run.
+#
+# BOTH secrets must be ORG secrets with all-repositories visibility,
+# and BOTH must exist in BOTH org secret stores, the Actions one and
+# the Dependabot one. Org scope, because this template fans out to every
+# managed repo, including repos created after the secrets were set, so a
+# per-repo copy is not feasible. Both stores, because this workflow runs
+# on pull_request, which includes Dependabot's own PRs, and a run
+# triggered by a Dependabot PR resolves every secrets.* reference from
+# the Dependabot store rather than the Actions store — so a secret
+# present in only one store leaves one class of runs unable to mint.
+# Both reasons are properties of the secrets, so they hold for the
+# private key exactly as they do for the Client ID, and wherever else
+# these secrets are read.
+# The converger provisions neither: set both by hand, at that scope, in
+# both stores. The mint step below feeds the Client ID to
+# actions/create-github-app-token's client-id: input, the non-deprecated
+# one; its app-id: input carries an upstream deprecationMessage, so
+# passing that one warns on every run on every managed repo.
+# Without them, actions/create-github-app-token fails fast with a clear
+# error, which is the intended behaviour: do NOT fall back to GITHUB_TOKEN.
+#
+# Serialize runs so concurrent passes do not race on a mutation. Keyed on
+# PR number, which every event this workflow now listens for carries
+# (close-spaced opened -> ready_for_review on one PR must not overlap,
+# while two different PRs need not wait on each other). The
+# `|| github.workflow` fallback is kept as a belt-and-braces default for
+# any event that somehow arrives without a `pull_request` payload; with
+# the sweep triggers moved out (issue #77, see header) nothing reaches it
+# in normal operation. cancel-in-progress: false so each event is
+# processed in order; the enabledAt idempotency guard in the job makes a
+# repeat run a no-op.
 concurrency:
-  group: auto-enable-automerge-${{ github.event.pull_request.number }}
+  group: auto-enable-automerge-${{ github.event.pull_request.number || github.workflow }}
   cancel-in-progress: false
 
 # The privileged work uses an installation token minted at runtime from
-# AUTOMERGE_APP_ID + AUTOMERGE_APP_PRIVATE_KEY by
+# AUTOMERGE_APP_CLIENT_ID + AUTOMERGE_APP_PRIVATE_KEY by
 # actions/create-github-app-token (see header comment), not the default
 # GITHUB_TOKEN. This permissions block governs only the default
 # GITHUB_TOKEN, which no step here reads. contents: read is the
-# conventional minimum in case a future step adds actions/checkout.
-# pull-requests: write is intentionally NOT granted -- the App's
-# installation token authorises the mutation.
+# conventional minimum in case a future step adds actions/checkout or reads
+# repo metadata via the default token. pull-requests: write is
+# intentionally NOT granted -- the App's installation token authorises the
+# mutation.
 permissions:
   contents: read
 
 jobs:
   enable-automerge:
+    # Native-auto-merge path for ALL PRs (human and Dependabot alike),
+    # and now the only job in this workflow (issue #77 -- see header).
+    # The `github.event_name == 'pull_request'` clause is redundant with
+    # the trigger list above now that the sweep triggers have moved out,
+    # and is kept deliberately: it is what makes this job safe if a
+    # non-pull_request trigger is ever added back, since every other
+    # clause below reads a `github.event.pull_request` field that would
+    # then be absent.
     if: >-
+      github.event_name == 'pull_request' &&
       github.event.pull_request.draft == false &&
       !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
     runs-on: ubuntu-latest
     steps:
       - name: Mint App installation token
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.AUTOMERGE_APP_ID }}
+          client-id: ${{ secrets.AUTOMERGE_APP_CLIENT_ID }}
           private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
       - name: Enable auto-merge with custom commit message
         env:
@@ -83,6 +149,7 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
           REPO_OWNER: ${{ github.event.repository.owner.login }}
           REPO_NAME: ${{ github.event.repository.name }}
         run: |
@@ -110,6 +177,21 @@ jobs:
             exit 0
           fi
           HEADLINE="Merge PR: ${PR_TITLE} (#${PR_NUMBER})"
+          # GitHub caps commit messages at 16383 chars. A large grouped
+          # Dependabot PR body (release notes x N, itself already capped
+          # at Dependabot's 64K body limit) can blow past that, which
+          # would otherwise fail this mutation with "Commit message is
+          # too long" and, worse, poison the Dependabot REST-merge
+          # pass's candidate gate over in auto-rebase-prs.yml (this
+          # job's failed check run drags statusCheckRollup.state away
+          # from SUCCESS). Truncate at 16000 chars (headroom under 16383
+          # for the marker line, the URL, and the joining newlines) and
+          # append the PR URL so the untruncated body is always
+          # reachable. Bodies under the cap pass through unchanged.
+          BODY="${PR_BODY:-}"
+          if [ "${#BODY}" -gt 16000 ]; then
+            BODY="${BODY:0:16000}"$'\n\n'"[TRUNCATED — full description: ${PR_URL}]"
+          fi
           # GraphQL enablePullRequestAutoMerge: commitHeadline /
           # commitBody set the merge commit message.
           gh api graphql \
@@ -125,4 +207,4 @@ jobs:
             }' \
             -f prId="$PR_NODE_ID" \
             -f headline="$HEADLINE" \
-            -f body="${PR_BODY:-}"
+            -f body="$BODY"

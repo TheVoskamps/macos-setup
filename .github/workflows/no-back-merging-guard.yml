@@ -1,12 +1,35 @@
+# no-back-merging-guard workflow, rendered by the converger.
+#
+# Installed at <repo-root>/.github/workflows/no-back-merging-guard.yml
+# (alongside its sibling script at
+# <repo-root>/.github/scripts/no-back-merging-guard.sh, self-tested by
+# <repo-root>/.github/scripts/test-no-back-merging-guard.sh). Shipped
+# UNCONDITIONALLY (RENDERED_WORKFLOWS in src/converge/files.ts) — the
+# guard has no ecosystem dependency; it is pure git-history hygiene and
+# is desirable on every repo.
+#
+# Purpose: reject PRs whose head branch contains a back-merge from the
+# default branch (a merge commit whose incoming parent is reachable from
+# `origin/<default>`), forcing feature branches to rebase rather than
+# merge the base in. Its job name `no-back-merging-guard` is a required
+# status check in `protect-main` (assets/protect-main-ruleset.json),
+# which holds only because this workflow ships on every managed repo: a
+# required check that no workflow runs leaves every PR pending (the
+# phantom-check hang).
+#
+# Placeholders:
+#   main   Default branch of the target repo. The guard
+#                        runs on pull_request events targeting it. The
+#                        per-PR base is read from github.base_ref at run
+#                        time, so the guard still follows a base-branch
+#                        rename for the actual comparison.
 name: no-back-merging-guard
 on:
   pull_request:
     branches: [main]
 
-# Least-privilege default for the GITHUB_TOKEN. The guard only checks
-# out the repo and runs a shell script, so read access to contents is
-# all it needs; this root-level block applies to every job unless a job
-# overrides it.
+# Least-privilege: the guard only reads git history to detect back-merge
+# commits. No write scopes are needed.
 permissions:
   contents: read
 
@@ -25,16 +48,18 @@ permissions:
 jobs:
   no-back-merging-guard:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      # fetch-depth: 0 fetches all history for all branches, so
+      # `origin/<base>` is already present after checkout — no separate
+      # authenticated `git fetch` step is needed (and none would work:
+      # persist-credentials: false leaves no token in git config).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
-
-      - name: Fetch base branch
-        env:
-          BASE: ${{ github.base_ref }}
-        run: git fetch origin "$BASE"
+          persist-credentials: false
 
       - name: Run no-back-merging guard
         env:

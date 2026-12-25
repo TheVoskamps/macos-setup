@@ -1,10 +1,11 @@
 version: 2
 updates:
-  - package-ecosystem: "github-actions"
-    directory: "/"
+  - package-ecosystem: "bundler"
+    directories:
+      - "**/*"
     target-branch: "main"
     schedule:
-      interval: "weekly"
+      interval: "daily"
     cooldown:
       default-days: 7
     open-pull-requests-limit: 10
@@ -13,11 +14,817 @@ updates:
         update-types:
           - "version-update:semver-major"
     groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
+      aws-cdk:
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "@aws-cdk/*"
+          - "constructs"
+      vite-toolchain:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "rollup"
+          - "typescript"
+          - "vue"
+          - "@vue/*"
+          - "@vitest/*"
+          - "vitest"
+      fastapi-stack:
+        patterns:
+          - "fastapi"
+          - "starlette"
+          - "pydantic"
+          - "pydantic-*"
+          - "pydantic_*"
+          - "uvicorn"
+          - "uvicorn-*"
+      sqlalchemy-stack:
+        patterns:
+          - "sqlalchemy"
+          - "alembic"
+          - "asyncpg"
+          - "psycopg"
+          - "psycopg2"
+          - "psycopg2-binary"
+      auth-stack:
+        patterns:
+          - "authlib"
+          - "python-jose"
+          - "python-jose[*]"
+          - "pyjwt"
+          - "cryptography"
+      aws-sdk:
+        patterns:
+          - "boto3"
+          - "botocore"
+          - "aiobotocore"
+          - "s3transfer"
+      test-stack:
+        patterns:
+          - "pytest"
+          - "pytest-*"
+      bundler-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+      bundler-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "cargo"
+    directories:
+      - "**/*"
+    target-branch: "main"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
+      aws-cdk:
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "@aws-cdk/*"
+          - "constructs"
+      vite-toolchain:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "rollup"
+          - "typescript"
+          - "vue"
+          - "@vue/*"
+          - "@vitest/*"
+          - "vitest"
+      fastapi-stack:
+        patterns:
+          - "fastapi"
+          - "starlette"
+          - "pydantic"
+          - "pydantic-*"
+          - "pydantic_*"
+          - "uvicorn"
+          - "uvicorn-*"
+      sqlalchemy-stack:
+        patterns:
+          - "sqlalchemy"
+          - "alembic"
+          - "asyncpg"
+          - "psycopg"
+          - "psycopg2"
+          - "psycopg2-binary"
+      auth-stack:
+        patterns:
+          - "authlib"
+          - "python-jose"
+          - "python-jose[*]"
+          - "pyjwt"
+          - "cryptography"
+      aws-sdk:
+        patterns:
+          - "boto3"
+          - "botocore"
+          - "aiobotocore"
+          - "s3transfer"
+      test-stack:
+        patterns:
+          - "pytest"
+          - "pytest-*"
+      cargo-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+      cargo-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "composer"
+    directories:
+      - "**/*"
+    target-branch: "main"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
+      aws-cdk:
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "@aws-cdk/*"
+          - "constructs"
+      vite-toolchain:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "rollup"
+          - "typescript"
+          - "vue"
+          - "@vue/*"
+          - "@vitest/*"
+          - "vitest"
+      fastapi-stack:
+        patterns:
+          - "fastapi"
+          - "starlette"
+          - "pydantic"
+          - "pydantic-*"
+          - "pydantic_*"
+          - "uvicorn"
+          - "uvicorn-*"
+      sqlalchemy-stack:
+        patterns:
+          - "sqlalchemy"
+          - "alembic"
+          - "asyncpg"
+          - "psycopg"
+          - "psycopg2"
+          - "psycopg2-binary"
+      auth-stack:
+        patterns:
+          - "authlib"
+          - "python-jose"
+          - "python-jose[*]"
+          - "pyjwt"
+          - "cryptography"
+      aws-sdk:
+        patterns:
+          - "boto3"
+          - "botocore"
+          - "aiobotocore"
+          - "s3transfer"
+      test-stack:
+        patterns:
+          - "pytest"
+          - "pytest-*"
+      composer-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+      composer-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "docker"
+    directories:
+      - "**/*"
+    target-branch: "main"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
+      aws-cdk:
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "@aws-cdk/*"
+          - "constructs"
+      vite-toolchain:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "rollup"
+          - "typescript"
+          - "vue"
+          - "@vue/*"
+          - "@vitest/*"
+          - "vitest"
+      fastapi-stack:
+        patterns:
+          - "fastapi"
+          - "starlette"
+          - "pydantic"
+          - "pydantic-*"
+          - "pydantic_*"
+          - "uvicorn"
+          - "uvicorn-*"
+      sqlalchemy-stack:
+        patterns:
+          - "sqlalchemy"
+          - "alembic"
+          - "asyncpg"
+          - "psycopg"
+          - "psycopg2"
+          - "psycopg2-binary"
+      auth-stack:
+        patterns:
+          - "authlib"
+          - "python-jose"
+          - "python-jose[*]"
+          - "pyjwt"
+          - "cryptography"
+      aws-sdk:
+        patterns:
+          - "boto3"
+          - "botocore"
+          - "aiobotocore"
+          - "s3transfer"
+      test-stack:
+        patterns:
+          - "pytest"
+          - "pytest-*"
+      docker-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+      docker-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "main"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
+      aws-cdk:
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "@aws-cdk/*"
+          - "constructs"
+      vite-toolchain:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "rollup"
+          - "typescript"
+          - "vue"
+          - "@vue/*"
+          - "@vitest/*"
+          - "vitest"
+      fastapi-stack:
+        patterns:
+          - "fastapi"
+          - "starlette"
+          - "pydantic"
+          - "pydantic-*"
+          - "pydantic_*"
+          - "uvicorn"
+          - "uvicorn-*"
+      sqlalchemy-stack:
+        patterns:
+          - "sqlalchemy"
+          - "alembic"
+          - "asyncpg"
+          - "psycopg"
+          - "psycopg2"
+          - "psycopg2-binary"
+      auth-stack:
+        patterns:
+          - "authlib"
+          - "python-jose"
+          - "python-jose[*]"
+          - "pyjwt"
+          - "cryptography"
+      aws-sdk:
+        patterns:
+          - "boto3"
+          - "botocore"
+          - "aiobotocore"
+          - "s3transfer"
+      test-stack:
+        patterns:
+          - "pytest"
+          - "pytest-*"
       github-actions-minor-and-patch:
         update-types:
           - "minor"
           - "patch"
       github-actions-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "gomod"
+    directories:
+      - "**/*"
+    target-branch: "main"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
+      aws-cdk:
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "@aws-cdk/*"
+          - "constructs"
+      vite-toolchain:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "rollup"
+          - "typescript"
+          - "vue"
+          - "@vue/*"
+          - "@vitest/*"
+          - "vitest"
+      fastapi-stack:
+        patterns:
+          - "fastapi"
+          - "starlette"
+          - "pydantic"
+          - "pydantic-*"
+          - "pydantic_*"
+          - "uvicorn"
+          - "uvicorn-*"
+      sqlalchemy-stack:
+        patterns:
+          - "sqlalchemy"
+          - "alembic"
+          - "asyncpg"
+          - "psycopg"
+          - "psycopg2"
+          - "psycopg2-binary"
+      auth-stack:
+        patterns:
+          - "authlib"
+          - "python-jose"
+          - "python-jose[*]"
+          - "pyjwt"
+          - "cryptography"
+      aws-sdk:
+        patterns:
+          - "boto3"
+          - "botocore"
+          - "aiobotocore"
+          - "s3transfer"
+      test-stack:
+        patterns:
+          - "pytest"
+          - "pytest-*"
+      gomod-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+      gomod-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "gradle"
+    directories:
+      - "**/*"
+    target-branch: "main"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
+      aws-cdk:
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "@aws-cdk/*"
+          - "constructs"
+      vite-toolchain:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "rollup"
+          - "typescript"
+          - "vue"
+          - "@vue/*"
+          - "@vitest/*"
+          - "vitest"
+      fastapi-stack:
+        patterns:
+          - "fastapi"
+          - "starlette"
+          - "pydantic"
+          - "pydantic-*"
+          - "pydantic_*"
+          - "uvicorn"
+          - "uvicorn-*"
+      sqlalchemy-stack:
+        patterns:
+          - "sqlalchemy"
+          - "alembic"
+          - "asyncpg"
+          - "psycopg"
+          - "psycopg2"
+          - "psycopg2-binary"
+      auth-stack:
+        patterns:
+          - "authlib"
+          - "python-jose"
+          - "python-jose[*]"
+          - "pyjwt"
+          - "cryptography"
+      aws-sdk:
+        patterns:
+          - "boto3"
+          - "botocore"
+          - "aiobotocore"
+          - "s3transfer"
+      test-stack:
+        patterns:
+          - "pytest"
+          - "pytest-*"
+      gradle-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+      gradle-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "maven"
+    directories:
+      - "**/*"
+    target-branch: "main"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
+      aws-cdk:
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "@aws-cdk/*"
+          - "constructs"
+      vite-toolchain:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "rollup"
+          - "typescript"
+          - "vue"
+          - "@vue/*"
+          - "@vitest/*"
+          - "vitest"
+      fastapi-stack:
+        patterns:
+          - "fastapi"
+          - "starlette"
+          - "pydantic"
+          - "pydantic-*"
+          - "pydantic_*"
+          - "uvicorn"
+          - "uvicorn-*"
+      sqlalchemy-stack:
+        patterns:
+          - "sqlalchemy"
+          - "alembic"
+          - "asyncpg"
+          - "psycopg"
+          - "psycopg2"
+          - "psycopg2-binary"
+      auth-stack:
+        patterns:
+          - "authlib"
+          - "python-jose"
+          - "python-jose[*]"
+          - "pyjwt"
+          - "cryptography"
+      aws-sdk:
+        patterns:
+          - "boto3"
+          - "botocore"
+          - "aiobotocore"
+          - "s3transfer"
+      test-stack:
+        patterns:
+          - "pytest"
+          - "pytest-*"
+      maven-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+      maven-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "npm"
+    directories:
+      - "**/*"
+    target-branch: "main"
+    schedule:
+      interval: "daily"
+    versioning-strategy: increase
+    cooldown:
+      semver-major-days: 14
+      semver-minor-days: 7
+      semver-patch-days: 7
+      default-days: 7
+    open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
+      aws-cdk:
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "@aws-cdk/*"
+          - "constructs"
+      vite-toolchain:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "rollup"
+          - "typescript"
+          - "vue"
+          - "@vue/*"
+          - "@vitest/*"
+          - "vitest"
+      fastapi-stack:
+        patterns:
+          - "fastapi"
+          - "starlette"
+          - "pydantic"
+          - "pydantic-*"
+          - "pydantic_*"
+          - "uvicorn"
+          - "uvicorn-*"
+      sqlalchemy-stack:
+        patterns:
+          - "sqlalchemy"
+          - "alembic"
+          - "asyncpg"
+          - "psycopg"
+          - "psycopg2"
+          - "psycopg2-binary"
+      auth-stack:
+        patterns:
+          - "authlib"
+          - "python-jose"
+          - "python-jose[*]"
+          - "pyjwt"
+          - "cryptography"
+      aws-sdk:
+        patterns:
+          - "boto3"
+          - "botocore"
+          - "aiobotocore"
+          - "s3transfer"
+      test-stack:
+        patterns:
+          - "pytest"
+          - "pytest-*"
+      npm-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+      npm-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "pip"
+    directories:
+      - "**/*"
+    target-branch: "main"
+    schedule:
+      interval: "daily"
+    versioning-strategy: increase
+    cooldown:
+      semver-major-days: 14
+      semver-minor-days: 7
+      semver-patch-days: 7
+      default-days: 7
+    open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
+      aws-cdk:
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "@aws-cdk/*"
+          - "constructs"
+      vite-toolchain:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "rollup"
+          - "typescript"
+          - "vue"
+          - "@vue/*"
+          - "@vitest/*"
+          - "vitest"
+      fastapi-stack:
+        patterns:
+          - "fastapi"
+          - "starlette"
+          - "pydantic"
+          - "pydantic-*"
+          - "pydantic_*"
+          - "uvicorn"
+          - "uvicorn-*"
+      sqlalchemy-stack:
+        patterns:
+          - "sqlalchemy"
+          - "alembic"
+          - "asyncpg"
+          - "psycopg"
+          - "psycopg2"
+          - "psycopg2-binary"
+      auth-stack:
+        patterns:
+          - "authlib"
+          - "python-jose"
+          - "python-jose[*]"
+          - "pyjwt"
+          - "cryptography"
+      aws-sdk:
+        patterns:
+          - "boto3"
+          - "botocore"
+          - "aiobotocore"
+          - "s3transfer"
+      test-stack:
+        patterns:
+          - "pytest"
+          - "pytest-*"
+      pip-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+      pip-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "terraform"
+    directories:
+      - "**/*"
+    target-branch: "main"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
+      aws-cdk:
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "@aws-cdk/*"
+          - "constructs"
+      vite-toolchain:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "rollup"
+          - "typescript"
+          - "vue"
+          - "@vue/*"
+          - "@vitest/*"
+          - "vitest"
+      fastapi-stack:
+        patterns:
+          - "fastapi"
+          - "starlette"
+          - "pydantic"
+          - "pydantic-*"
+          - "pydantic_*"
+          - "uvicorn"
+          - "uvicorn-*"
+      sqlalchemy-stack:
+        patterns:
+          - "sqlalchemy"
+          - "alembic"
+          - "asyncpg"
+          - "psycopg"
+          - "psycopg2"
+          - "psycopg2-binary"
+      auth-stack:
+        patterns:
+          - "authlib"
+          - "python-jose"
+          - "python-jose[*]"
+          - "pyjwt"
+          - "cryptography"
+      aws-sdk:
+        patterns:
+          - "boto3"
+          - "botocore"
+          - "aiobotocore"
+          - "s3transfer"
+      test-stack:
+        patterns:
+          - "pytest"
+          - "pytest-*"
+      terraform-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+      terraform-security:
         applies-to: security-updates
         patterns:
           - "*"
