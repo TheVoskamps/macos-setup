@@ -217,7 +217,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           # A comma-separated list: every present ubuntu-runner language
           # in one database bootstrap.
@@ -232,7 +232,7 @@ jobs:
       # No `category:` — see the "NO EXPLICIT `category:`" note in the
       # header. The action derives one from this job's id.
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
 
   # The non-ubuntu (today: swift, on macOS) analysis, which EXISTS ONLY
   # when such a language is in the tree — a Swift-less repo never
@@ -255,7 +255,7 @@ jobs:
           persist-credentials: false
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ needs.codeql-required.outputs.swift_languages }}
           config-file: ./.github/codeql/codeql-config.yml
@@ -264,4 +264,4 @@ jobs:
       # distinct from `codeql-required`'s, which is exactly what keeps
       # the two uploads from displacing each other.
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
