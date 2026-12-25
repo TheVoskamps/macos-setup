@@ -22,7 +22,9 @@
 #   - An unknown language is a usage error (exit 2).
 #
 # The script discovers source via `git ls-files`, so each fixture lives
-# in its own throwaway git repo with the relevant files committed.
+# in its own throwaway git repo with the relevant files committed. Where
+# the repo sets `codeql-paths-ignore`, the cases run against a copy of the
+# script without it, so they hold whatever paths the repo ignores.
 #
 # Exit codes:
 #   0 -- all cases pass
@@ -42,6 +44,7 @@ fi
 
 TMP=$(mktemp -d 2>/dev/null || mktemp -d -t codeql-language-present)
 trap 'rm -rf "$TMP"' EXIT
+# codeql-paths-ignore renders here: test a copy of the script without it.
 
 pass=0
 fail=0

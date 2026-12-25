@@ -4,7 +4,7 @@
 #
 # Installed verbatim (no placeholders) at
 # <repo-root>/.github/scripts/install-dasel.sh by the converger
-# (VERBATIM_SCRIPTS in src/converge/files.ts), alongside its self-test,
+# (SCRIPTS in src/converge/files.ts), alongside its self-test,
 # test-install-dasel.sh. No rendered workflow or action calls it: a CI
 # script that needs dasel runs it first.
 #

@@ -4,7 +4,7 @@
 #
 # Installed verbatim (no placeholders) at
 # <repo-root>/.github/scripts/dependency-install-gate.sh by the
-# converger (VERBATIM_SCRIPTS in src/converge/files.ts), alongside its
+# converger (SCRIPTS in src/converge/files.ts), alongside its
 # workflow at
 # <repo-root>/.github/workflows/dependency-install-gate.yml.
 #

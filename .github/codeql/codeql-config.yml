@@ -5,10 +5,11 @@
 # src/converge/files.ts). Referenced by the workflow's `config-file:`
 # input.
 #
-# This file has no placeholders. It is shipped verbatim and gives the
-# security-extended query suite plus path filters that exclude vendored
-# and generated code from analysis. Tune `paths-ignore` per repo after
-# the first run if the Security tab flags third-party code.
+# This file gives the security-extended query suite plus path filters
+# that exclude vendored and generated code from analysis. A repo whose
+# Security tab flags further third-party code adds its own patterns under
+# `codeql-paths-ignore` in its .github/gh-repo-config.json, and the
+# converger renders them after the standard ones.
 name: "Default CodeQL config"
 
 # Run the security-extended suite (the default security queries plus
@@ -25,3 +26,4 @@ paths-ignore:
   - "**/build/**"
   - "**/*.min.js"
   - "**/generated/**"
+  # codeql-paths-ignore renders here.
