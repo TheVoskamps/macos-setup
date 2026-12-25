@@ -2,11 +2,12 @@
 #
 # codeql-language-present.sh
 #
-# Installed verbatim (no placeholders) at
-# <repo-root>/.github/scripts/codeql-language-present.sh by the
-# converger (VERBATIM_SCRIPTS in src/converge/files.ts), alongside the
-# CodeQL workflow at
-# <repo-root>/.github/workflows/codeql.yml.
+# Installed at <repo-root>/.github/scripts/codeql-language-present.sh by
+# the converger (SCRIPTS in src/converge/files.ts), alongside the CodeQL
+# workflow at <repo-root>/.github/workflows/codeql.yml. It has no
+# placeholders. The one part that differs between repos is the
+# `codeql-paths-ignore` slot in ls_present, filled from the repo's own
+# settings file when the converger renders the script.
 #
 # Runtime language-presence detection for the CodeQL workflow. The
 # workflow's detect STEP calls this script in `--matrix` mode and splits
@@ -15,10 +16,11 @@
 # single `codeql-required` job's one init+analyze pair, and any
 # non-ubuntu language (today only swift, on macOS) drives the separate
 # `analyze-swift` job, which exists only when that set is non-empty. So
-# a language is analyzed IFF that language's source is in the tracked
-# tree at that moment. A language that lands AFTER setup is analyzed on
-# the next PR with nothing re-installed; an absent language is not
-# analyzed at all (fails OPEN — no phantom check).
+# a language is analyzed IFF the tracked tree holds that language's source
+# outside the repo's `codeql-paths-ignore` patterns at that moment. A
+# language that lands AFTER setup is analyzed on the next PR with nothing
+# re-installed; an absent language is not analyzed at all (fails OPEN — no
+# phantom check).
 #
 # Every mode below shares ONE `present()` predicate (a `git ls-files`
 # check per language, plus the unconditional `actions` floor), defined
@@ -57,7 +59,8 @@
 #
 # Presence heuristics via `git ls-files` (tracked files only, so
 # gitignored generated/vendored trees never count; the grep excludes
-# vendored trees force-added by mistake). Swift is detected cheaply on
+# vendored trees force-added by mistake, and the repo's
+# `codeql-paths-ignore` the files it matches). Swift is detected cheaply on
 # Ubuntu here (a `git ls-files` for `*.swift`); ONLY when present does
 # --matrix add its macos-latest entry, so a Swift-less repo never
 # provisions macOS.
@@ -88,14 +91,17 @@ EXCLUDE_RE='(^|/)(node_modules|vendor|cdk\.out|\.build)/'
 ALL_LANGUAGES="javascript-typescript python go java-kotlin csharp c-cpp ruby rust swift actions"
 
 # ls_present <glob>...  -> exit 0 if any tracked, non-vendored file
-# matches at least one glob; exit 1 otherwise. Never prints.
+# matches at least one glob; exit 1 otherwise. Never prints. A file the
+# repo's `codeql-paths-ignore` leaves out of analysis does not count, so a
+# language found only among such files is absent.
 ls_present() {
   local hit
+  # codeql-paths-ignore renders here: leave out the files it matches.
   hit="$(git ls-files "$@" 2>/dev/null | grep -vE "$EXCLUDE_RE" | head -n 1)"
   [ -n "$hit" ]
 }
 
-# present <language> -> exit 0 when the language's source is in the tree.
+# present <language> -> exit 0 when ls_present finds the language's source.
 # `actions` is the unconditional floor (the converger always installs
 # workflows).
 present() {

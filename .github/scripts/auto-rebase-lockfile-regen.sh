@@ -3,7 +3,7 @@
 # auto-rebase-lockfile-regen.sh
 #
 # Shipped byte-for-byte by this repo's converger (src/converge/files.ts's
-# VERBATIM_SCRIPTS) into the target repo at
+# SCRIPTS) into the target repo at
 # .github/scripts/auto-rebase-lockfile-regen.sh. It has NO placeholders.
 #
 # Regenerate npm and pnpm lockfiles that are desynced from their

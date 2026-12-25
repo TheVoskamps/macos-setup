@@ -102,8 +102,8 @@
 # overrides/resolutions classified on the override VALUE, and Docker
 # `tag@sha256:` digests (the digest is read; the floating tag is
 # allowed alongside it). Nested pnpm-workspace.yaml roots are a
-# separate, standalone violation. See the script header for the full
-# list.
+# separate, standalone violation, save for the roots a repo lists under
+# `allowed-nested-pnpm-roots`. See the script header for the full list.
 #
 # Pin-check ONLY -- there is NO install / build step. The discovery +
 # run-all-then-fail + classifier logic lives in the sibling script

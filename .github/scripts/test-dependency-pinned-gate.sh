@@ -35,7 +35,9 @@
 #     from manifest failures.
 #
 # The gate discovers manifests via `git ls-files`, so each fixture lives
-# in its own throwaway git repo with the relevant files committed.
+# in its own throwaway git repo with the relevant files committed. Where
+# the repo sets `allowed-nested-pnpm-roots`, the cases run against a copy
+# of the script without it, so they hold whatever roots the repo allows.
 #
 # Exit codes:
 #   0 -- all cases pass
@@ -55,6 +57,7 @@ fi
 
 TMP=$(mktemp -d 2>/dev/null || mktemp -d -t dependency-pinned-gate)
 trap 'rm -rf "$TMP"' EXIT
+# allowed-nested-pnpm-roots renders here: test a copy of the script without it.
 
 pass=0
 fail=0
