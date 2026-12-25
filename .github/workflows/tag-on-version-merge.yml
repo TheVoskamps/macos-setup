@@ -1,0 +1,110 @@
+# Template rendered by this repo's converger (src/converge/render.ts's
+# renderPrAutomationTemplate) into the target repo at
+# .github/workflows/tag-on-version-merge.yml.
+#
+# Placeholders, each substituted by renderPrAutomationTemplate:
+#   main   branch whose version changes are tagged (e.g. main)
+#   thevoskamps-pr-automations         GitHub App slug used for automation
+#   AUTOMERGE_APP_CLIENT_ID  ORG secret holding the App Client ID
+#                        (e.g. AUTOMERGE_APP_CLIENT_ID)
+#   AUTOMERGE_APP_PRIVATE_KEY  ORG secret holding the App private key
+#                        (e.g. AUTOMERGE_APP_PRIVATE_KEY)
+#
+# Creates the tag `v<version>` on a push to main that changes
+# `version` in the root `package.json`. It creates the tag and nothing
+# else: building a release is the repo's own workflow, started by the tag.
+#
+# OPT-IN. A repo is tagged only while its org custom property
+# `gh-repo-config-tag-on-version-merge` is `true`. An unset value, or an
+# org that does not define the property, tags nothing.
+#
+# The property is read when the workflow runs, not when it is rendered,
+# because the converger never deletes a file: a workflow rendered only
+# where the property is `true` would keep tagging after it is cleared.
+#
+# Auth: the tag is created as the GitHub App "thevoskamps-pr-automations", never with the
+# default GITHUB_TOKEN. A tag pushed with GITHUB_TOKEN starts no other
+# workflow, so the repo's release workflow would never run.
+# auto-enable-automerge.yml's header states how the two secrets are
+# provisioned.
+name: tag-on-version-merge
+on:
+  push:
+    # Naming a branch is also what keeps tag pushes out, which GitHub does
+    # not apply `paths:` to.
+    branches: [main]
+    paths: [package.json]
+
+# Governs the default GITHUB_TOKEN alone, which only reads package.json.
+permissions:
+  contents: read
+
+# No `concurrency:` group: a group cancels the run already pending in it,
+# and each run is the only one that tags its own push.
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      # Outputs `version` only when the push changed it, and every later
+      # step is conditional on that output.
+      - name: Compare version before and after the push
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Prints the version in package.json at a commit, or nothing when
+          # the commit has no package.json, the file has no version, or the
+          # commit is the all-zero one a branch's first push reports. Any
+          # other failed read returns 1, which fails the run.
+          version_at() {
+            local file="${RUNNER_TEMP}/package.json" err="${RUNNER_TEMP}/gh-api.err"
+            if gh api -H "Accept: application/vnd.github.raw+json" \
+              "repos/${REPO}/contents/package.json?ref=$1" >"$file" 2>"$err"; then
+              jq -r '.version // empty' "$file"
+            elif ! grep -q '(HTTP 404)' "$err"; then
+              cat "$err" >&2
+              return 1
+            fi
+          }
+          OLD=$(version_at "$BEFORE")
+          NEW=$(version_at "$AFTER")
+          if [ -z "$NEW" ] || [ "$NEW" = "$OLD" ]; then
+            echo "version is unchanged ('${OLD}' -> '${NEW}'); nothing to tag"
+            exit 0
+          fi
+          echo "version changed: '${OLD}' -> '${NEW}'"
+          echo "version=${NEW}" >>"$GITHUB_OUTPUT"
+
+      - name: Mint App installation token
+        id: app-token
+        if: steps.version.outputs.version != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.AUTOMERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+
+      - name: Create the tag when the repo asks for it
+        if: steps.version.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ENABLED=$(gh api "repos/${REPO}/properties/values" \
+            --jq '.[] | select(.property_name == "gh-repo-config-tag-on-version-merge") | .value')
+          if [ "$ENABLED" != "true" ]; then
+            echo "gh-repo-config-tag-on-version-merge is '${ENABLED:-unset}', not 'true'; not tagging"
+            exit 0
+          fi
+          # Creating a ref that exists is an error, which fails the run and
+          # leaves the existing tag where it is.
+          gh api --method POST "repos/${REPO}/git/refs" \
+            -f ref="refs/tags/v${VERSION}" \
+            -f sha="$SHA"
