@@ -1,3 +1,14 @@
+# CodeQL configuration, rendered by the converger.
+#
+# Installed at <repo-root>/.github/codeql/codeql-config.yml on every
+# managed repo, paired with codeql.yml (RENDERED_AT_PATH in
+# src/converge/files.ts). Referenced by the workflow's `config-file:`
+# input.
+#
+# This file has no placeholders. It is shipped verbatim and gives the
+# security-extended query suite plus path filters that exclude vendored
+# and generated code from analysis. Tune `paths-ignore` per repo after
+# the first run if the Security tab flags third-party code.
 name: "Default CodeQL config"
 
 # Run the security-extended suite (the default security queries plus
