@@ -27,11 +27,32 @@
 #   is actually present in the tracked tree (e.g. ["npm","pip"]), read by
 #   the workflow's detect STEP. Its output decides which PMs the single
 #   `install-gate-required` job's install LOOP runs this script for, and
-#   arms that job's conditional toolchain steps (`Set up Node`, `Set up
-#   Python`, CodeArtifact auth). It reuses the SAME discovery predicate
-#   the run loop uses, so what the detect step reports cannot drift from
-#   what the gate checks. Emits `[]` (valid JSON, not an empty string)
-#   when none are present.
+#   arms that job's conditional toolchain steps (`Install dasel`, `Read
+#   the toolchain versions`, `Set up Node`, `Set up pnpm`, `Set up
+#   Corepack`, `Set up Python`, CodeArtifact auth), and decides whose
+#   rejected version pin fails it.
+#   It reuses the SAME discovery predicate the run loop uses, so what
+#   the detect step reports cannot drift from what the gate checks.
+#   Emits `[]` (valid JSON, not an empty string) when none are present.
+#
+#   `npm`, `pnpm`, and `node` run by name from PATH, but for a pinned
+#   pnpm this script installs, which runs by its own path.
+#
+#   ROOT_PNPM_VERSION -- the root's pnpm: the version
+#   toolchain-versions.sh reports, from the root package.json's
+#   `devEngines.packageManager` or `packageManager`. The pnpm the
+#   workflow's `Set up pnpm` installs is not always it: for an array
+#   `devEngines.packageManager` that step installs the `packageManager`
+#   pin, or fails where there is none, and for a root package.json opening
+#   with a byte order mark it fails. Empty or unset where the root pins
+#   none.
+#
+#   ROOT_PNPM_SHA512 -- the hex of the root pin's `+sha512.<hex>`, as
+#   toolchain-versions.sh reports it in `pnpm_sha512`; empty or unset
+#   where that pin carries none.
+#
+#   The pnpm mode never reads the root package.json's `packageManager`
+#   itself.
 #
 # Behavior:
 #   - Discovers every relevant manifest via `git ls-files` (tracked
@@ -44,16 +65,35 @@
 #     fails on any package.json/package-lock.json drift; --ignore-scripts
 #     blocks install lifecycle scripts, which the integrity check never
 #     needs and which are an arbitrary-code-execution vector in CI).
-#   - pnpm: runs `pnpm install --frozen-lockfile --ignore-scripts`
-#     (Corepack-aware -- honors a `packageManager` pin in package.json;
-#     --frozen-lockfile fails on any package.json/pnpm-lock.yaml drift).
-#   - pnpm and yarn run `corepack enable` first and fail the manifest's
-#     check, running no install, when it fails.
+#   - pnpm: runs
+#     `pnpm install --frozen-lockfile --ignore-scripts`
+#     (--frozen-lockfile fails on any package.json/pnpm-lock.yaml drift;
+#     a PR head's `.pnpmfile.cjs` still runs, and can read the
+#     CodeArtifact token)
+#     with the pnpm the workflow installed, or none where the root pins
+#     none. A manifest whose nearest `packageManager`
+#     below the root, or failing that ROOT_PNPM_VERSION, pins a different
+#     pnpm version than the installed one, or pins one where no pnpm can
+#     be run, is installed with the pinned version, which this script
+#     installs for it with npm; where that install fails, the manifest
+#     fails its check, naming the pinned version, and runs no install. A
+#     pin carrying a sha512 hash -- a nested `+sha512.<hex>`, or for the
+#     root ROOT_PNPM_SHA512 -- is installed only from a tarball `npm pack`
+#     fetched whose SHA-512 is that hex; on a mismatch nothing is
+#     installed and the manifest fails its check, naming the pinned
+#     version and the mismatch. A nested pin whose suffix holds `sha512.`
+#     but is not `+sha512.<hex>` fails its manifest's check, and nothing
+#     is installed or run for it. A
+#     manifest that pins no pnpm where no pnpm can be run fails its check,
+#     saying to pin pnpm in the root package.json's `packageManager`, and
+#     runs no install.
 #   - yarn: replays yarn.lock and fails on any package.json/yarn.lock
 #     drift, blocking install/build lifecycle scripts to the same ACE
-#     standard as npm/pnpm (Corepack-aware). The flag surface is version-
-#     aware: yarn v1 -> `--frozen-lockfile --ignore-scripts`; yarn Berry
-#     (v2+) -> `--immutable --mode=skip-build`.
+#     standard as npm/pnpm. The flag surface is version-aware: yarn v1
+#     -> `--frozen-lockfile --ignore-scripts`; yarn Berry (v2+) ->
+#     `--immutable --mode=skip-build`. It runs `corepack enable` first
+#     and fails the manifest's check, running no install, when that
+#     fails.
 #   - pip: runs a resolver-only pre-flight over each requirements*.txt,
 #     and over each pyproject.toml that DECLARES dependencies
 #     (validate-when-present -- a deps-less, config-only pyproject is
@@ -93,27 +133,30 @@ esac
 # `git ls-files` lists only tracked files, so gitignored generated
 # manifests (cdk.out/, .build/, node_modules/) never appear; the
 # greps below are belt-and-suspenders in case any such path is ever
-# force-added.
+# force-added. A lockfile matches by its exact name at any depth, so a
+# file whose name only ends in one, such as old-package-lock.json, is
+# not a lockfile. Paths are NUL-terminated (`-z`), so git never quotes
+# one and the greps' `^` anchors at the path's first character.
 discover() {
   case "$MODE" in
     npm)
-      git ls-files '*package-lock.json' \
-        | grep -vE '(^|/)(node_modules|cdk\.out|\.build)/' || true
+      git ls-files -z ':(glob)**/package-lock.json' \
+        | grep -zvE '(^|/)(node_modules|cdk\.out|\.build)/' || true
       ;;
     pnpm)
-      git ls-files '*pnpm-lock.yaml' \
-        | grep -vE '(^|/)(node_modules|cdk\.out|\.build)/' || true
+      git ls-files -z ':(glob)**/pnpm-lock.yaml' \
+        | grep -zvE '(^|/)(node_modules|cdk\.out|\.build)/' || true
       ;;
     yarn)
-      git ls-files '*yarn.lock' \
-        | grep -vE '(^|/)(node_modules|cdk\.out|\.build)/' || true
+      git ls-files -z ':(glob)**/yarn.lock' \
+        | grep -zvE '(^|/)(node_modules|cdk\.out|\.build)/' || true
       ;;
     *)
       # pip: requirements*.txt plus pyproject.toml (the latter is
       # validate-when-present: a deps-less, config-only pyproject is
       # filtered out by declares_deps() below, not installed here).
-      git ls-files '*requirements*.txt' '*pyproject.toml' \
-        | grep -vE '(^|/)(node_modules|cdk\.out|\.build)/' || true
+      git ls-files -z '*requirements*.txt' '*pyproject.toml' \
+        | grep -zvE '(^|/)(node_modules|cdk\.out|\.build)/' || true
       ;;
   esac
 }
@@ -124,7 +167,8 @@ discover() {
 # table. A config/pytest-only pyproject (a [project] table with no
 # deps and no [build-system]) must be SKIPPED -- it would error a
 # naive `pip install .` and is not a dependency manifest. Parsed with
-# tomllib (stdlib in the gate's Python 3.11) rather than fragile grep.
+# tomllib (stdlib since Python 3.11, the oldest Python
+# toolchain-versions.sh accepts) rather than fragile grep.
 declares_deps() {
   local pyproject="$1"
   python3 - "$pyproject" <<'PY'
@@ -152,7 +196,7 @@ PY
 present_mode() {
   local m="$1" line
   MODE="$m"
-  while IFS= read -r line; do
+  while IFS= read -r -d '' line; do
     [ -z "$line" ] && continue
     if [ "${line##*/}" = "pyproject.toml" ] && ! declares_deps "$line"; then
       continue
@@ -181,28 +225,203 @@ if [ "$MODE" = "--present" ]; then
     fi
   done
   json="[$entries]"
-  # STDOUT IS THE WHOLE INTERFACE. This mode used to ALSO write
-  # `pms=$json` into `$GITHUB_OUTPUT`, which the retired `detect` job
-  # re-exported as a job output for its `gate` matrix to consume. The
-  # issue-#77 collapse removed that job, and the detect STEP that
-  # replaced it captures this stdout and derives its OWN `pm_csv` /
-  # `node` / `pip` outputs from it. Nothing reads a `pms` output any
-  # more, so writing one back would be dead code. Do not reinstate it.
+  # STDOUT IS THE WHOLE INTERFACE. The workflow's detect step captures
+  # it and derives its own outputs (`pm_csv`, `node`, `yarn`, `pip`)
+  # from it. Nothing reads a `pms` output, so this mode writes nothing
+  # to `$GITHUB_OUTPUT`.
   echo "$json"
   exit 0
 fi
 
 # enable_corepack <manifest> <dir>: run `corepack enable` in <dir> so the
-# install runs the package manager version `packageManager` pins. Fails
-# closed: on failure it prints corepack's output and an error naming
-# <manifest> and returns non-zero, so the caller runs no install rather
-# than whatever pnpm or yarn is on PATH.
+# install runs the yarn version `packageManager` pins. Fails closed: on
+# failure it prints corepack's output and an error naming <manifest> and
+# returns non-zero, so the caller runs no install rather than whatever
+# yarn is on PATH.
 enable_corepack() {
   local manifest="$1" dir="$2" out
   if ! out="$( cd "$dir" && corepack enable 2>&1 )"; then
     echo "$out"
     echo "::error file=$manifest::corepack enable failed for $manifest; running no $MODE install for it."
     return 1
+  fi
+}
+
+# nested_package_manager <dir>: print the `packageManager` field of the
+# package.json nearest <dir>, walking up to but not including the working
+# directory (the repo root), or nothing when no package.json on the way
+# declares one. The root package.json is never read: the root's pnpm is
+# ROOT_PNPM_VERSION. Returns non-zero when a package.json on the way does
+# not parse.
+nested_package_manager() {
+  local dir="$1" pm
+  while [ "$dir" != "." ]; do
+    if [ -f "$dir/package.json" ]; then
+      pm="$(node -e '
+        const manifest = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+        if (typeof manifest.packageManager === "string") process.stdout.write(manifest.packageManager);
+      ' "$dir/package.json")" || return 1
+      if [ -n "$pm" ]; then
+        printf '%s' "$pm"
+        return 0
+      fi
+    fi
+    dir="$(dirname "$dir")"
+  done
+}
+
+# The pnpm select_pnpm picked for the manifest being checked.
+PNPM_CMD=pnpm
+
+# The directory each pinned pnpm is installed under, made on first use
+# and removed on exit.
+PINNED_PNPM_ROOT=""
+trap 'if [ -n "$PINNED_PNPM_ROOT" ]; then rm -rf "$PINNED_PNPM_ROOT"; fi' EXIT
+
+# sha512_hex <file>: print the lowercase hex SHA-512 of <file>.
+sha512_hex() {
+  node -e '
+    const hash = require("crypto").createHash("sha512");
+    process.stdout.write(hash.update(require("fs").readFileSync(process.argv[1])).digest("hex"));
+  ' "$1"
+}
+
+# install_pinned_pnpm <manifest> <version> <source> <sha512>: set PNPM_CMD
+# to a pnpm at <version>, which <source> pins, installed with npm under
+# PINNED_PNPM_ROOT, which mktemp makes under RUNNER_TEMP, a directory no
+# user but the runner's can write at any level, or under TMPDIR outside a
+# workflow. Every npm call runs from / or from a fresh directory mktemp
+# made under PINNED_PNPM_ROOT, with its config files pinned: the project's
+# to that directory or ignored, the global one to a file that does not
+# exist, and the user one to NPM_CONFIG_USERCONFIG's, or a file that does
+# not exist. So no file another user wrote chooses the registry. Only a
+# release version (MAJOR.MINOR.PATCH, no component with a leading zero,
+# with an optional prerelease) is installed, so a pin naming a URL, a path
+# or a dist-tag never fetches anything but a pnpm release, and the tarball
+# `npm pack` writes is named by <version> as given. With no <sha512>,
+# `pnpm@<version>` is installed the first time a manifest pins it. With
+# one, `npm pack`, run in a fresh directory, fetches the tarball into that
+# directory on every npm version and runs nothing, and that tarball is
+# installed only when its SHA-512 is <sha512>; on a mismatch, print an
+# error naming <manifest>, <version> and the mismatch, install nothing and
+# fail. On any other failure, or when the installed pnpm reports another
+# version, print an error naming <manifest>, <version> and <source> and
+# fail.
+install_pinned_pnpm() {
+  local manifest="$1" version="$2" source="$3" sha512="$4" prefix reported pack actual
+  local release='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.]+)?$'
+  local failed="::error file=$manifest::Could not install pnpm $version, which $source pins for $manifest; running no pnpm install for it."
+  local -a config
+  if ! [[ "$version" =~ $release ]]; then
+    echo "$failed"
+    return 1
+  fi
+  if [ -z "$PINNED_PNPM_ROOT" ] &&
+    ! PINNED_PNPM_ROOT="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/pinned-pnpm.XXXXXX")"; then
+    PINNED_PNPM_ROOT=""
+    echo "$failed"
+    return 1
+  fi
+  config=(--userconfig "${NPM_CONFIG_USERCONFIG:-$PINNED_PNPM_ROOT/no-user-npmrc}"
+    --globalconfig "$PINNED_PNPM_ROOT/no-global-npmrc")
+  if [ -n "$sha512" ]; then
+    echo "Fetching pnpm $version, which $source pins for $manifest, to check it against its sha512 hash."
+    if ! pack="$(mktemp -d "$PINNED_PNPM_ROOT/pack.XXXXXX")" ||
+      ! ( cd "$pack" && npm pack "pnpm@$version" --prefix "$pack" "${config[@]}" ) ||
+      ! actual="$(sha512_hex "$pack/pnpm-$version.tgz")"; then
+      echo "$failed"
+      return 1
+    fi
+    if [ "$actual" != "$(tr '[:upper:]' '[:lower:]' <<< "$sha512")" ]; then
+      echo "::error file=$manifest::The pnpm $version tarball does not match the sha512 hash $source pins for $manifest; installing no pnpm and running no pnpm install for it."
+      return 1
+    fi
+    prefix="$pack/prefix"
+    if ! ( cd "$pack" && npm install --global --prefix "$prefix" "./pnpm-$version.tgz" --ignore-scripts "${config[@]}" ); then
+      echo "$failed"
+      return 1
+    fi
+  else
+    prefix="$PINNED_PNPM_ROOT/$version"
+    if [ ! -x "$prefix/bin/pnpm" ]; then
+      echo "Installing pnpm $version, which $source pins for $manifest."
+      if ! ( cd / && npm install --global --prefix "$prefix" "pnpm@$version" --ignore-scripts "${config[@]}" ); then
+        echo "$failed"
+        return 1
+      fi
+    fi
+  fi
+  if ! reported="$( cd / && "$prefix/bin/pnpm" --version )" || [ "$reported" != "$version" ]; then
+    echo "$failed"
+    return 1
+  fi
+  PNPM_CMD="$prefix/bin/pnpm"
+}
+
+# select_pnpm <manifest> <dir>: set PNPM_CMD to the pnpm that installs
+# <manifest>. The pin is the nearest `packageManager` below the repo root
+# for <dir> when a package.json there declares one, and otherwise the
+# root's pnpm, ROOT_PNPM_VERSION, which the workflow takes from
+# toolchain-versions.sh, and which is empty where the root pins none. The
+# installed pnpm is used when the pin names it or names no
+# pnpm, and otherwise the pinned version, which install_pinned_pnpm
+# installs, so a nested package that pins another version is never
+# checked by a pnpm the project does not use. When a nested field cannot
+# be read, a nested pnpm pin's suffix holds `sha512.` but is not
+# `+sha512.<hex>`, no pnpm can be run and nothing pins one, or the pinned
+# pnpm cannot be installed, print an error naming <manifest> and fail, so
+# the caller runs no install. The installed version is read outside the
+# repo, so no project's `packageManager` can change which pnpm answers,
+# and from stdout alone, so a warning pnpm or Node writes to stderr is
+# never part of it.
+select_pnpm() {
+  local manifest="$1" dir="$2" pm pinned="" sha512="" source="" installed
+  PNPM_CMD=pnpm
+  if ! pm="$(nested_package_manager "$dir")"; then
+    echo "::error file=$manifest::Could not read the packageManager field for $manifest; running no pnpm install for it."
+    return 1
+  fi
+  if [ -n "$pm" ]; then
+    case "$pm" in
+      pnpm@*)
+        # `packageManager` is `pnpm@<version>[+<integrity>]`, where the
+        # integrity `sha512.<hex>` is checked on install. A suffix that
+        # holds `sha512.` but is not `sha512.<hex>` is refused, as
+        # toolchain-versions.sh refuses it on the root's pin.
+        pinned="${pm#pnpm@}"
+        case "$pinned" in
+          *+*)
+            if [[ ${pinned#*+} =~ ^sha512[.]([0-9A-Fa-f]+)$ ]]; then
+              sha512="${BASH_REMATCH[1]}"
+            elif [[ ${pinned#*+} == *sha512.* ]]; then
+              echo "::error file=$manifest::The packageManager pin $pm for $manifest carries a sha512 hash that is not +sha512.<hex>; running no pnpm install for it."
+              return 1
+            fi
+            ;;
+        esac
+        pinned="${pinned%%+*}"
+        source=packageManager
+        ;;
+    esac
+  elif [ -n "${ROOT_PNPM_VERSION:-}" ]; then
+    pinned="$ROOT_PNPM_VERSION"
+    sha512="${ROOT_PNPM_SHA512:-}"
+    source="the root package.json"
+  fi
+  installed="$( cd / && pnpm --version )" || installed=""
+  if [ -z "$source" ]; then
+    if [ -z "$installed" ]; then
+      echo "::error file=$manifest::No pnpm could be run for $manifest, and no packageManager pins one for it; pin pnpm in the root package.json's packageManager. Running no pnpm install for it."
+      return 1
+    fi
+    return 0
+  fi
+  if [ -z "$installed" ]; then
+    echo "No pnpm could be run for $manifest; using pnpm $pinned, which $source pins for it."
+    install_pinned_pnpm "$manifest" "$pinned" "$source" "$sha512" || return 1
+  elif [ "$installed" != "$pinned" ]; then
+    echo "$manifest is pinned to pnpm $pinned by $source, but the installed pnpm is $installed; using pnpm $pinned for it."
+    install_pinned_pnpm "$manifest" "$pinned" "$source" "$sha512" || return 1
   fi
 }
 
@@ -224,13 +443,17 @@ install_one() {
     # pnpm install --frozen-lockfile replays pnpm-lock.yaml exactly and
     # fails on any drift between package.json and pnpm-lock.yaml.
     # --ignore-scripts blocks lifecycle scripts (same ACE rationale as
-    # npm above). Corepack provisions the pnpm version pinned by the
-    # project's `packageManager` field, so the gate runs the same pnpm
-    # the project does.
+    # npm above), but not a PR head's `.pnpmfile.cjs`, whose hooks run
+    # here and can read the CodeArtifact token. Skipping the pnpmfile
+    # would leave the lockfile's `pnpmfileChecksum` uncomputed on pnpm 9
+    # and 10, failing every in-sync lockfile in a repo with a pnpmfile
+    # with ERR_PNPM_LOCKFILE_CONFIG_MISMATCH. select_pnpm makes the gate
+    # run the same pnpm the project pins, or fail the manifest saying it
+    # cannot.
     local dir
     dir="$(dirname "$manifest")"
-    enable_corepack "$manifest" "$dir" || return 1
-    ( cd "$dir" && pnpm install --frozen-lockfile --ignore-scripts )
+    select_pnpm "$manifest" "$dir" || return 1
+    ( cd "$dir" && "$PNPM_CMD" install --frozen-lockfile --ignore-scripts )
   elif [ "$MODE" = "yarn" ]; then
     # Replay yarn.lock exactly (drift check) AND block install/build
     # lifecycle scripts -- the same ACE rationale as npm/pnpm above: the
@@ -273,14 +496,16 @@ install_one() {
   elif [ "${manifest##*/}" = "pyproject.toml" ]; then
     # Validate-when-present: only deps-declaring pyprojects reach here
     # (filtered in the discovery loop). Resolver-only pre-flight on the
-    # project's own declared deps, host-Python independent, no wheel
+    # project's own declared deps, on the Python on PATH, no wheel
     # build -- consistent with the requirements*.txt path below.
     local dir
     dir="$(dirname "$manifest")"
     ( cd "$dir" && pip install --dry-run --ignore-installed . )
   else
-    # Resolver-only pre-flight: host-Python independent, does NOT build
-    # wheels, catches mutually-incompatible pins. --ignore-installed so
+    # Resolver-only pre-flight: does NOT build wheels, catches
+    # mutually-incompatible pins, and refuses a pin whose Requires-Python
+    # excludes the Python on PATH, which the workflow sets up from the repo's
+    # pin, or at 3.11 where no file specifies one. --ignore-installed so
     # already-present host packages don't mask a manifest that under-
     # specifies its deps.
     pip install --dry-run --ignore-installed -r "$manifest"
@@ -292,7 +517,7 @@ install_one() {
 # A pyproject.toml that declares no dependencies is dropped here so it
 # never enters the run loop and never affects no-manifests-green.
 MANIFESTS=()
-while IFS= read -r line; do
+while IFS= read -r -d '' line; do
   [ -z "$line" ] && continue
   if [ "${line##*/}" = "pyproject.toml" ] && ! declares_deps "$line"; then
     echo "Skipping $line (declares no dependencies)."

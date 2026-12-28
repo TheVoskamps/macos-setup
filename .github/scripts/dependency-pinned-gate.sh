@@ -147,26 +147,28 @@ EXCLUDE_RE='(^|/)(node_modules|cdk\.out|\.build)/'
 # Discover tracked manifests for the mode, excluding generated/vendored
 # trees. `git ls-files` lists only tracked files, so gitignored
 # generated manifests never appear; the grep is belt-and-suspenders in
-# case any such path is ever force-added.
+# case any such path is ever force-added. Paths are NUL-terminated
+# (`-z`), so git never quotes one and the grep's `^` anchors at the
+# path's first character.
 discover() {
   case "$MODE" in
     npm)
-      git ls-files '*package.json' | grep -vE "$EXCLUDE_RE" || true
+      git ls-files -z '*package.json' | grep -zvE "$EXCLUDE_RE" || true
       ;;
     pip)
-      git ls-files '*requirements*.txt' '*pyproject.toml' \
-        | grep -vE "$EXCLUDE_RE" || true
+      git ls-files -z '*requirements*.txt' '*pyproject.toml' \
+        | grep -zvE "$EXCLUDE_RE" || true
       ;;
     actions)
-      git ls-files '.github/workflows/*.yml' '.github/workflows/*.yaml' \
-        | grep -vE "$EXCLUDE_RE" || true
+      git ls-files -z '.github/workflows/*.yml' '.github/workflows/*.yaml' \
+        | grep -zvE "$EXCLUDE_RE" || true
       ;;
     docker)
-      git ls-files '*Dockerfile' '*Dockerfile.*' '*.dockerfile' \
-        | grep -vE "$EXCLUDE_RE" || true
+      git ls-files -z '*Dockerfile' '*Dockerfile.*' '*.dockerfile' \
+        | grep -zvE "$EXCLUDE_RE" || true
       ;;
     go)
-      git ls-files '*go.mod' | grep -vE "$EXCLUDE_RE" || true
+      git ls-files -z '*go.mod' | grep -zvE "$EXCLUDE_RE" || true
       ;;
   esac
 }
@@ -176,8 +178,9 @@ discover() {
 # uses, so the detected set (which ecosystems the workflow's loop
 # iterates over) cannot drift from what the gate actually checks.
 present_mode() {
+  local line
   MODE="$1"
-  [ -n "$(discover | head -n 1)" ]
+  IFS= read -r -d '' line < <(discover)
 }
 
 # --present: emit a JSON array of the ecosystems actually present in the
@@ -1114,10 +1117,10 @@ classify_one() {
 # pair and returns non-zero when any is found.
 check_nested_pnpm_roots() {
   local roots=()
-  while IFS= read -r line; do
+  while IFS= read -r -d '' line; do
     [ -z "$line" ] && continue
     roots+=("$line")
-  done < <(git ls-files '*pnpm-workspace.yaml' | grep -vE "$EXCLUDE_RE" || true)
+  done < <(git ls-files -z '*pnpm-workspace.yaml' | grep -zvE "$EXCLUDE_RE" || true)
   # allowed-nested-pnpm-roots renders here: read each path unquoted too.
 
   local found=0
@@ -1145,7 +1148,7 @@ check_nested_pnpm_roots() {
 # Read discovered manifests into an array. Avoid `mapfile` (bash 4+) so
 # the script and its self-test also run under macOS bash 3.2.
 MANIFESTS=()
-while IFS= read -r line; do
+while IFS= read -r -d '' line; do
   [ -z "$line" ] && continue
   MANIFESTS+=("$line")
 done < <(discover)

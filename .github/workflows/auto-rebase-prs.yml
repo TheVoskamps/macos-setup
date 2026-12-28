@@ -12,22 +12,27 @@
 #   AUTOMERGE_APP_PRIVATE_KEY  ORG secret, provisioned exactly like
 #                        AUTOMERGE_APP_CLIENT_ID above, holding the App
 #                        private key (e.g. AUTOMERGE_APP_PRIVATE_KEY)
-#   macos-setup-auto-rebase[bot]         git identity used for rebase commits, e.g.
-#                        "<repo>-auto-rebase[bot]"
+#   macos-setup-auto-rebase[bot]         git identity the job rebases and commits
+#                        lockfiles under, and by which the lockfile-regen
+#                        and REST-merge passes recognise the job's own
+#                        commits, e.g. "<repo>-auto-rebase[bot]"
 #   no-back-merging-guard  name of the repo's required-check
 #                        workflow that, on completion, should trigger a
 #                        rebase pass (e.g. no-back-merging-guard). The
 #                        trigger always renders: the converger ships that
 #                        workflow (src/converge/files.ts's
 #                        RENDERED_WORKFLOWS) in the same converger PR.
-#   do-not-merge  label that opts a PR out of automation
+#   do-not-merge  label that opts a PR out of automation,
+#                        the closing of a Dependabot PR included
 #   merge  REST merge method (lowercase): merge | squash
 #                        | rebase. Used by the Dependabot REST-merge
 #                        pass below.
 #   dependency-install-gate  name of the dependency-install-gate
 #                        workflow whose failing check signals a
 #                        lockfile desync (e.g. dependency-install-gate).
-#                        Drives the lockfile-regen pass below. The
+#                        Drives the lockfile-regen pass below, and tells
+#                        the REST-merge pass whether a red Dependabot PR
+#                        may be red for its lockfile. The regen
 #                        pass always renders, for the same reason as the
 #                        no-back-merging-guard trigger above.
 #   install-gate-required  name of the CheckRun within
@@ -45,12 +50,15 @@ on:
     # ONE SWEEP, SPLIT ONLY TO SAVE RUNS. Every scheduled tick runs the
     # whole job: the rebase pass, the lockfile-regen pass, and the
     # REST-merge pass, and no step reads which cron entry fired. So
-    # every tick rebases PRs that have fallen behind, human and
-    # Dependabot alike (a Dependabot PR still under Dependabot's
-    # management is rebased by the REST-merge pass, once green), and
-    # merges whatever can merge: the REST-merge pass merges green
-    # Dependabot PRs, and a human PR brought current merges through
-    # auto-enable-automerge.yml's native auto-merge.
+    # every tick rebases PRs that have fallen behind: human PRs in the
+    # rebase pass, and, in the REST-merge pass, Dependabot PRs that are
+    # green and that no person has taken over. It also
+    # merges whatever can merge: the REST-merge pass merges a Dependabot
+    # PR that is green, current and not taken over, and a human PR
+    # brought current merges through auto-enable-automerge.yml's native
+    # auto-merge. And it closes a PR whose rebase leaves no commit, and a
+    # red or conflicting Dependabot PR built from a group, as rule 6 and
+    # "Dependabot PRs" below say.
     #
     # What a tick catches: work the event-driven triggers above missed.
     # mergeStateStatus is computed lazily, so right after a push to
@@ -151,9 +159,10 @@ on:
 # a `pull_request` event, where the PR number it keys on always exists.
 #
 # For the `/rebase` slash command (issue_comment trigger) only the
-# single commenting PR is considered, and the comment author must have
-# write (or admin) permission on THIS repo so arbitrary commenters
-# cannot trigger a force-push. Authorization is enforced in two stages:
+# single commenting PR is considered, and no pass acts on it unless it
+# is open. The comment author must have write (or admin) permission on
+# THIS repo so arbitrary commenters cannot trigger a force-push.
+# Authorization is enforced in two stages:
 # the job-level `if:` below applies the cheap event-payload pre-filters
 # (the comment is on a PR and the body contains `/rebase`), and an early
 # "Authorize /rebase commenter" step queries the authoritative
@@ -173,20 +182,17 @@ on:
 #   1. Skip if PR is in draft state.
 #   2. Skip if PR carries the `do-not-merge` label (escape
 #      hatch).
-#   3. Skip Dependabot-authored PRs (author.login == "dependabot") that
-#      Dependabot still manages, UNLESS a non-Dependabot actor has
-#      already pushed to the branch. "Still managed" is read from the
-#      HEAD commit author login: it equals `dependabot[bot]` while
-#      Dependabot owns the PR and changes once a human pushes. Rebasing a
-#      managed Dependabot PR breaks Dependabot's management (it will no
-#      longer recreate/supersede/auto-update it) and re-triggers every
-#      required check for nothing; once a human has pushed, Dependabot has
-#      already stopped managing it, so the exclusion lifts and the PR is
-#      rebased like any human PR. This exclusion is scoped to ROUTINE
-#      behind-main rebasing; the lockfile-regen pass below is EXEMPT and
-#      acts on Dependabot PRs too. The explicit `/rebase` slash command
-#      (issue_comment path) also bypasses this exclusion -- it is a
-#      deliberate human override.
+#   3. Skip every PR Dependabot created (author.login == "dependabot"),
+#      whatever commits it carries. A rebase here would rewrite
+#      Dependabot's commit, after which Dependabot by default stops
+#      rebasing the PR, and would re-run every required check of a PR
+#      that may not be green. The REST-merge pass rebases a green one
+#      that no person has taken over, and no other. This exclusion is
+#      scoped to ROUTINE behind-main rebasing; the lockfile-regen pass
+#      below acts on Dependabot PRs too, but for one a person has taken
+#      over. The explicit `/rebase` slash command (issue_comment path)
+#      also bypasses this exclusion -- it is a deliberate human override,
+#      and acts on a PR a person has taken over too.
 #   4. Only act on PRs whose mergeStateStatus is BEHIND or BLOCKED --
 #      the two states that can mean "behind the base branch". BLOCKED is
 #      overloaded (it can also mean missing review or failing checks),
@@ -196,8 +202,76 @@ on:
 #   5. Attempt a rebase onto origin/main. If clean,
 #      force-push with --force-with-lease so concurrent author pushes
 #      are not clobbered.
-#   6. If the rebase produces conflicts, abort and leave the PR alone.
-#      No comment, no failure; the PR author handles it.
+#   6. If the rebase leaves the head equal to origin/main,
+#      every change in the PR is already there. Instead of force-pushing,
+#      delete the PR's branch, comment on the PR saying so, and close the
+#      PR if GitHub has not already. The deletion holds the same lease: if
+#      the branch moved during the run, log the commit read and the commit
+#      it now holds, and leave the branch and the PR to the next run.
+#      The REST-merge pass does the same when its rebase of a green
+#      Dependabot PR leaves the head equal to origin/main.
+#   7. If the rebase produces conflicts, abort and leave the PR alone.
+#      No comment, no failure; the PR author handles it. The REST-merge
+#      pass instead closes a Dependabot PR built from a group when its
+#      rebase conflicts, as "Dependabot PRs" below says.
+#
+# Dependabot PRs. A sweep decides about each open one in this order:
+#   1. Is it one to LEAVE ALONE? No pass of a sweep rebases, regenerates
+#      a lockfile on, merges, closes or comments on a Dependabot PR that
+#      is a draft, carries the `do-not-merge` label, or that a
+#      person has TAKEN OVER: one with a commit the base lacks that is
+#      neither Dependabot's nor the job's. A commit is Dependabot's when
+#      its author is `dependabot[bot]` and its committer is GitHub,
+#      `dependabot[bot]` or the `macos-setup-auto-rebase[bot]` identity, the committer
+#      this job's rebase leaves. A commit is the job's when its author and
+#      its committer are both the `macos-setup-auto-rebase[bot]` identity. A PR with more
+#      commits than the query returns counts as taken over, since not all
+#      of them were seen. Commit identities are git fields that anyone who
+#      can push to the PR's branch can set, so this relies on who can push
+#      there.
+#   2. Is it RED -- is its head commit's status check rollup FAILURE or
+#      ERROR? Lockfile repair comes before closing: a red PR gets the
+#      question whether its lockfile is the reason.
+#        - A stale lockfile the lockfile-regen pass can regenerate: that
+#          pass pushes the regenerated one, and the new head is judged by
+#          its own checks.
+#        - Not the lockfile: the REST-merge pass closes the PR, if it was
+#          built from a group. That is so when the
+#          `install-gate-required` check passed on the head, or when it
+#          failed and the lockfile-regen pass, in the same run, examined
+#          that head and found no stale lockfile or one it cannot
+#          regenerate.
+#        - Not known yet: the PR stays open for a later run to judge. That
+#          is so while the check has not completed on the head, and when
+#          it failed but the lockfile-regen pass was skipped, did not
+#          examine that head, stopped on an error, a dasel or pinned pnpm
+#          that did not install, a registry or network that gave npm or
+#          pnpm no answer and a regenerated lockfile that could not be
+#          written into the checkout included, or regenerated the
+#          lockfile, pushed or not.
+#      The check has passed when every run of it on the head completed
+#      with SUCCESS, NEUTRAL or SKIPPED, and has failed when one completed
+#      with any other conclusion, CANCELLED and TIMED_OUT included. While
+#      a run of it is still to complete, no PR is closed as red.
+#   3. Is it GREEN AND BEHIND -- is that rollup SUCCESS, every required
+#      check green, and the head behind the base? The REST-merge pass
+#      rebases it and leaves the merge to a later run. One whose rebase
+#      conflicts it closes, if it was built from a group; one whose rebase
+#      leaves no commit it closes as rule 6 above says, grouped or not.
+#   A PR whose rollup is pending or absent is never closed for it.
+#
+#   Closing a red or conflicting PR is its retry: Dependabot opens a new
+#   PR, on the current base, for a grouped update that is still needed.
+#   For a PR built OUTSIDE a group it is not: Dependabot then ignores that
+#   release and returns only with a newer version. So the REST-merge pass
+#   closes a red or conflicting PR only when its description opens with
+#   `Bumps the <group name> group`, which Dependabot writes on a grouped
+#   one alone. Any other red or conflicting one stays open for a person,
+#   with no comment, its branch kept, and one line in the run's log
+#   naming it.
+#   Closing deletes the head branch, under a lease on the commit judged,
+#   comments why, and closes the PR. If the branch moved, one log line
+#   says so and nothing else is done; the next run judges the PR afresh.
 #
 # Lockfile-regen pass, a SEPARATE pass after the rebase sweep:
 #   The dominant Dependabot failure is not a real conflict -- it is a
@@ -210,28 +284,160 @@ on:
 #   keying on the aggregate check is a widened pre-filter and never a
 #   widened action.
 #   This pass detects a PR whose
-#   `dependency-install-gate / install-gate-required` check is
-#   FAILING, checks out its head, and runs
-#   `.github/scripts/auto-rebase-lockfile-regen.sh`, which acts ONLY when
+#   `dependency-install-gate / install-gate-required` check has
+#   failed, as "Dependabot PRs" above defines it, checks out its head,
+#   and runs the default branch's copy of
+#   `.github/scripts/auto-rebase-lockfile-regen.sh`, taken before any
+#   pass checks out a PR head, so a PR head's copy never runs with the
+#   App token or the CodeArtifact configuration. The script acts ONLY when
 #   the desync is lockfile-only: it regenerates each desynced lockfile
 #   (`npm install --package-lock-only --ignore-scripts`, or
-#   `pnpm install --lockfile-only --ignore-scripts` under Corepack) and
-#   verifies the result replays under `npm ci --ignore-scripts` or
-#   `pnpm install --frozen-lockfile --ignore-scripts`. If a regen
-#   succeeds, this workflow commits the lockfile(s) and force-pushes with
-#   --force-with-lease; the push re-runs the install gate (and any build
-#   gate) on the corrected commit, and THAT re-run is the verification --
-#   a bad regen stays red rather than merging. If the gate-red is
-#   anything other than a fixable lockfile-only desync (an unsatisfiable
-#   manifest, a pip pin conflict), the script leaves the PR for a human.
+#   `pnpm install --lockfile-only --ignore-scripts`
+#   with the pnpm the lockfile's nearest `packageManager` below the repo
+#   root pins, else the one the PR head's root package.json pins, as the
+#   default branch's copy of .github/scripts/toolchain-versions.sh reports
+#   it, run against the PR head)
+#   and verifies the result replays under
+#   `npm ci --ignore-scripts` or
+#   `pnpm install --frozen-lockfile --ignore-scripts`.
+#   If a regen succeeds, this workflow commits the lockfile(s) and
+#   force-pushes with --force-with-lease; the push re-runs the install
+#   gate (and any build gate) on the corrected commit, and THAT re-run is
+#   the verification -- a bad regen stays red rather than merging. If the
+#   gate-red is anything other than a fixable lockfile-only desync (an
+#   unsatisfiable manifest, a pip pin conflict), nothing is committed. For
+#   each head it finds nothing to regenerate on, or a lockfile it cannot
+#   regenerate, the pass reports the PR and that head to the REST-merge
+#   pass, which on it closes a red Dependabot PR built from a group and
+#   leaves one built outside a group open, as "Dependabot PRs" above
+#   says. A PR by anyone else is left for its author.
 #
 #   This pass is EXEMPT from the Dependabot-author exclusion above: it
 #   acts on ANY author INCLUDING Dependabot, because Dependabot caused
 #   the desync and cannot regenerate the lockfile itself. The two paths
 #   are deliberately distinct: routine behind-main rebase skips
-#   Dependabot; gate-red-from-lockfile-desync regen acts on every author.
+#   Dependabot; gate-red-from-lockfile-desync regen acts on every author,
+#   but in a sweep not on a Dependabot PR a person has taken over.
 #   pip and yarn are out of scope (a pip gate failure is an unresolvable
 #   pin set, not a lockfile-only desync -- see the script header).
+#
+#   The lockfile commit is MARKED and is RECOGNISED as the job's own:
+#     - Its message carries `[dependabot skip]`. By default Dependabot
+#       stops rebasing a PR once extra commits are pushed to it; the mark
+#       tells it to go on, force-pushing over the commit. When that drops
+#       the commit, the install gate fails on the new head and this pass
+#       regenerates the lockfile again.
+#     - Its author and its committer are both the `macos-setup-auto-rebase[bot]` name and
+#       email that `Configure git identity` sets. A commit is the job's
+#       own when both are that identity: a rebase by anyone else keeps the
+#       author and replaces the committer, so the author alone does not
+#       show who last wrote the commit.
+#   Such a commit does not make a Dependabot PR one a person has taken
+#   over, so a regenerated lockfile does not leave the PR waiting for a
+#   person's review.
+#
+#   The job sets up the Node version the default branch's
+#   .github/scripts/toolchain-versions.sh reports for the default-branch
+#   checkout, and the pnpm pnpm/action-setup reads from that checkout's
+#   root package.json, where that script reports one; the regen script
+#   installs a PR's own root pnpm with npm where it differs from the one
+#   set up, checked against the pin's sha512 hash where it carries one.
+#   Where the default branch tracks no Node lockfile,
+#   the job installs no dasel, runs no such read, sets up no Node, no
+#   pnpm and no CodeArtifact step, and the pass runs under the runner
+#   image's own Node. The regen script reads a PR head's root pnpm only
+#   for a pnpm lockfile, with toolchain-versions.sh, which needs dasel:
+#   the first time a PR head tracks a pnpm lockfile and no dasel is on
+#   PATH, it runs the default branch's install-dasel.sh, copied before
+#   any PR head is checked out, so a repo none of whose PRs tracks a pnpm
+#   lockfile downloads no dasel. Where that install fails, the PR's pnpm
+#   lockfiles are left as they are. A later run tries again on a PR still
+#   open, and where the script finds one of the PR's lockfiles unfixable
+#   even so, the pass reports the head as one whose lockfile it cannot
+#   regenerate. Where
+#   toolchain-versions.sh rejects a Node or pnpm pin on the default
+#   branch, the job writes an error and skips this pass; the rebase and
+#   REST-merge passes still run. So they do where `Install dasel`,
+#   `Read the toolchain versions`, `Set up Node`, `Set up pnpm` or
+#   `Authenticate against CodeArtifact` fails: each continues on error,
+#   and a failure in any of the last four skips only this pass, as does
+#   a failed `Install dasel` that leaves the read no dasel. So they do
+#   too where the default branch has no regen script, no
+#   toolchain-versions.sh or no install-dasel.sh: the job warns and skips
+#   this pass.
+#
+# CodeArtifact, for the lockfile-regen pass: a regen resolves packages
+# as the install gate's replay does, so in a repo whose packages come
+# from AWS CodeArtifact it needs the same credential. The job calls
+# `./.github/actions/codeartifact-auth` after `Set up Node` and before
+# the rebase pass, while the default-branch checkout is in place, so it
+# runs the default branch's copy of the action and never a PR head's. It
+# runs only when the default branch tracks a package-lock.json,
+# pnpm-lock.yaml or yarn.lock, and the action no-ops where the
+# `CODEARTIFACT_ROLE` variable is unset. A failed role assumption shows
+# as a failed step and skips only the lockfile-regen pass; the rebase
+# and REST-merge passes run.
+#
+#   - The GRANT. The action exchanges an OIDC token for an AWS role, so
+#     the `rebase` job grants `id-token: write`, its only permission;
+#     every write still goes through the App token. The grant is LATENT
+#     on a repo no IAM role's trust policy names: such a repo can mint a
+#     token, but no role accepts it. The trust policy is the control, so
+#     it must name consuming repositories concretely, never with a
+#     wildcard.
+#   - The SCRUB. The regen needs only the package-manager configuration
+#     the action exports (`NPM_CONFIG_USERCONFIG` and the `YARN_NPM_*`
+#     variables). The action also exports the AWS session to every later
+#     step, the grant puts the OIDC request variables in the job's
+#     environment, and the regen step's own `env:` holds the App token.
+#     The regen step starts auto-rebase-lockfile-regen.sh without the AWS
+#     session, the OIDC request variables or the App token's environment
+#     variable, so the npm and pnpm it runs over a PR head's manifests
+#     resolve from CodeArtifact while their environment holds no other
+#     credential.
+#   - The APP TOKEN. actions/checkout clones with it and does not persist
+#     it in .git/config. Each pass hands it to `gh` and to the git
+#     commands that fetch from or push to origin, one command at a time,
+#     so no other command, the regen process included, has it in its
+#     environment or its git configuration. The credential helper that
+#     hands it to git answers only for the github.com host.
+#   - The PNPMFILE. Every regen and replay runs with --ignore-scripts, so
+#     no package script runs to read the CodeArtifact token. A PR head's
+#     .pnpmfile.cjs still runs under --ignore-scripts: pnpm loads its
+#     hooks in the regen, where they can read the CodeArtifact token. They
+#     reach no App token, and cannot reach a later command through a git
+#     hook, git configuration, the runner's file-command files, sudo, a
+#     PATH directory, or a background process. The regen step creates
+#     `lockfile-regen`, an unprivileged system user denied cron and at,
+#     and the regen script runs every npm and pnpm command as that user,
+#     with a PATH holding a directory root owns, which holds root's
+#     copies of the node, npm and pnpm the job set up, followed by
+#     /usr/bin and /bin, in a copy of the tree with no .git that the user
+#     owns, and copies only the regenerated lockfiles back into the
+#     checkout. Before any PR's regen, the step removes group and other
+#     write from /opt, the runner's tool cache, and the topmost of each
+#     directory on PATH, each entry in one, each link an entry's
+#     resolution passes through and what it resolves to, and every
+#     directory above any of them, that that user can write, but a sticky
+#     one, each with everything under it but a sticky directory or a link.
+#     It then checks as that user that it cannot run sudo and cannot write
+#     RUNNER_TEMP, the runner's file-command files, the checkout's .git,
+#     /usr/bin, /bin, the copied toolchain, or any of those PATH paths,
+#     sticky ones included, and skips the pass where it can. After each
+#     PR's regen, the script, and then the step whatever the script's
+#     exit, kill every process that user owns before the next git command
+#     runs, and where one may survive the step deletes the checkout's .git
+#     and fails, so not even actions/checkout's post-job cleanup runs git
+#     in it. Behind that,
+#     every git command in the regen step and the steps after it passes
+#     `-c core.hooksPath=/dev/null` and runs with
+#     GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1, the regen
+#     script writes the checkout's .git/config back byte for byte after
+#     each PR's regen, the step deleting .git and failing where it cannot,
+#     and the regen process runs with GITHUB_ENV, GITHUB_PATH and
+#     GITHUB_OUTPUT pointed at /dev/null. `Set up pnpm` installs pnpm
+#     under the runner's tool cache, at a path the regen step knows, so
+#     the step finds the pnpm it copies for that user.
 #
 # Auth: this workflow MUST run as the GitHub App "thevoskamps-pr-automations", not as
 # the default GITHUB_TOKEN. A push made with GITHUB_TOKEN does NOT
@@ -265,8 +471,11 @@ on:
 # not the default GITHUB_TOKEN. The block below therefore only governs
 # any implicit GITHUB_TOKEN usage (e.g. inside actions/checkout when no
 # explicit token is passed). actions/checkout here is given the minted
-# App token explicitly, so no contents: write is needed; keep the block
+# App token explicitly, and every later fetch and push is handed it
+# too, so no contents: write is needed; keep the block
 # minimal and let the App's installation permissions govern the work.
+# The `rebase` job's own block grants `id-token: write` alone, for
+# CodeArtifact (see the header).
 permissions: {}
 
 # A single flat group: every trigger here sweeps the whole eligible PR
@@ -301,6 +510,12 @@ jobs:
       github.event_name != 'issue_comment' ||
       (github.event.issue.pull_request != null &&
        contains(github.event.comment.body, '/rebase'))
+    # `id-token: write` lets the CodeArtifact step mint an OIDC token. A
+    # job-level block replaces the workflow-level `permissions: {}`, so
+    # this is the job's only GITHUB_TOKEN permission. See the header's
+    # CodeArtifact section for why the grant is latent where unused.
+    permissions:
+      id-token: write
     steps:
       - name: Mint App installation token
         id: app-token
@@ -347,11 +562,15 @@ jobs:
               ;;
           esac
 
+      # The App token clones the repo and is not persisted to .git/config:
+      # each pass hands it to the git commands that reach origin, one
+      # command at a time.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
 
       - name: Configure git identity
         run: |
@@ -359,19 +578,158 @@ jobs:
           git config user.name "macos-setup-auto-rebase[bot]"
           git config user.email "macos-setup-auto-rebase[bot]@users.noreply.github.com"
 
-      # Needed by the lockfile-regen pass below (`npm ci` / `npm install
-      # --package-lock-only`, and the Corepack that provisions pnpm).
-      # Pinned to node 22 to match the dependency-install-gate job's own
-      # `Set up Node`, so the regen replays the lockfile the same way the
-      # gate will after the force-push.
+      # The lockfile-regen pass reads these copies, taken from the
+      # default-branch checkout before any pass checks out a PR head, so
+      # a PR head that rewrites any of these scripts never changes what runs
+      # with the App token and the CodeArtifact configuration: the regen
+      # script, the toolchain-versions.sh it runs against each PR head to
+      # read that PR's root pnpm, and the install-dasel.sh it runs where
+      # that read finds no dasel on PATH. Where the default branch lacks
+      # any of them, the step warns and reports no `path`, which skips only
+      # the lockfile-regen pass.
+      - name: Take the default branch's lockfile-regen scripts
+        id: regen-script
+        run: |
+          set -euo pipefail
+          for script in .github/scripts/auto-rebase-lockfile-regen.sh .github/scripts/toolchain-versions.sh .github/scripts/install-dasel.sh; do
+            if [ ! -f "${script}" ]; then
+              echo "::warning::The default branch has no ${script}; skipping the lockfile-regen pass."
+              exit 0
+            fi
+          done
+          cp .github/scripts/auto-rebase-lockfile-regen.sh "${RUNNER_TEMP}/auto-rebase-lockfile-regen.sh"
+          cp .github/scripts/toolchain-versions.sh "${RUNNER_TEMP}/toolchain-versions.sh"
+          cp .github/scripts/install-dasel.sh "${RUNNER_TEMP}/install-dasel.sh"
+          {
+            echo "path=${RUNNER_TEMP}/auto-rebase-lockfile-regen.sh"
+            echo "toolchain=${RUNNER_TEMP}/toolchain-versions.sh"
+            echo "dasel=${RUNNER_TEMP}/install-dasel.sh"
+          } >> "$GITHUB_OUTPUT"
+
+      # Arms the dasel install, the toolchain read and the CodeArtifact
+      # step. Reads the default-branch checkout, before any pass checks
+      # out a PR head, skipping the trees the install gate's own lockfile
+      # discovery skips. Paths are NUL-terminated, so git quotes none and
+      # the exclusion's `^` anchors at the path's first character.
+      - name: Detect a tracked Node lockfile
+        id: node-lockfile
+        run: |
+          set -euo pipefail
+          tracked="$(git ls-files -z ':(glob)**/package-lock.json' ':(glob)**/pnpm-lock.yaml' ':(glob)**/yarn.lock' \
+            | grep -zvE '(^|/)(node_modules|cdk\.out|\.build)/' | tr '\0' '\n' || true)"
+          if [ -n "${tracked}" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # toolchain-versions.sh reads version files with dasel, which the
+      # runner image does not ship: both the read below and the regen
+      # script's read of each PR head's root pnpm need it on PATH. The
+      # installer is the default-branch checkout's copy, run before any
+      # pass checks out a PR head, and only where the read below runs;
+      # where it does not, the regen script runs the copy taken above the
+      # first time a PR head tracks a pnpm lockfile and no dasel is on
+      # PATH. A failure here stops no pass: where it leaves no dasel on
+      # PATH, the read below fails, which skips only the lockfile-regen
+      # pass.
+      - name: Install dasel
+        if: ${{ steps.node-lockfile.outputs.present == 'true' }}
+        continue-on-error: true
+        run: bash .github/scripts/install-dasel.sh
+
+      # The versions the default branch pins: each key toolchain-versions.sh
+      # prints becomes a step output, of which this job uses only Node's and
+      # pnpm's, so a rejected Python pin changes nothing here. Read here, from
+      # the default-branch checkout, before any pass checks out a PR head, so
+      # neither the script that runs nor the files it reads come from a PR,
+      # and no PR chooses the Node this App-token job runs. Each PR's own root
+      # pnpm is read later, by the regen script, from the PR head. Skipped
+      # where the default branch tracks no Node lockfile, so a version file
+      # never changes that repo's job. A failure here skips only the
+      # lockfile-regen pass.
+      - name: Read the toolchain versions
+        id: toolchain
+        if: ${{ steps.node-lockfile.outputs.present == 'true' }}
+        continue-on-error: true
+        run: bash .github/scripts/toolchain-versions.sh >> "$GITHUB_OUTPUT"
+
+      # A pin the script rejects is a failure, not a missing pin, but only
+      # the lockfile regen needs the repo's toolchain: the error is
+      # written, the regen pass is skipped, and the rebase and REST-merge
+      # passes run. The rejected tool is not set up, since the script
+      # prints no version for it; the other tool's valid pin still is.
+      - name: Report a rejected version pin
+        if: ${{ steps.toolchain.outputs.node_rejected == 'true' || steps.toolchain.outputs.pnpm_rejected == 'true' }}
+        run: echo "::error::toolchain-versions.sh rejected a version pin; its warning names the file"
+
+      # The Node the lockfile-regen pass runs npm, pnpm and the regen
+      # script's `packageManager` read under, at the version the default
+      # branch pins: the install gate sets up the version the PR head pins,
+      # so the two agree unless the PR itself changes the pin. Where the
+      # default branch pins none, none is set up and the runner image's own
+      # Node runs. A failure here, such as a version no Node release
+      # matches, skips only the lockfile-regen pass; the rebase and
+      # REST-merge passes need no Node of the repo's.
       - name: Set up Node
+        id: setup-node
+        if: ${{ steps.toolchain.outputs.node != '' }}
+        continue-on-error: true
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: ${{ steps.toolchain.outputs.node }}
           # setup-node otherwise restores an npm cache whenever package.json
           # names npm as its packageManager, which can fail the step when it
           # finds no lockfile, and adds a cache restore to this App-token job.
           package-manager-cache: false
+
+      # The pnpm on PATH for the lockfile-regen pass, at the version the
+      # default branch's root package.json pins; where it pins none, no
+      # pnpm is set up. Its `dest` is under the runner's tool cache, where
+      # the regen step finds the pnpm it copies for the unprivileged user
+      # the regen runs pnpm as (see the header). The action is given no
+      # `version`: it reads the root package.json's pnpm pin itself, an
+      # object `devEngines.packageManager` first and `packageManager`
+      # second, and a `version` input would make it fail wherever those
+      # two fields name different versions. It
+      # reads two roots toolchain-versions.sh accepts differently: it skips
+      # an array `devEngines.packageManager`, installing the `packageManager`
+      # pin or failing where there is none, and fails on a package.json
+      # that opens with a UTF-8 byte order mark. The pnpm the action
+      # installs is not checked against the pin's hash. The regen script
+      # takes each PR's root pnpm and its hash from the default branch's
+      # copy of toolchain-versions.sh, run against that PR's head, and
+      # installs, with npm, the pnpm a lockfile's nearest
+      # `packageManager` below the repo root, or failing that the PR's
+      # root, pins where that differs from this one or no pnpm can be run.
+      # It regenerates no lockfile that nothing pins where no pnpm
+      # can be run. Like `Set up Node`, a failure here skips only the
+      # lockfile-regen pass.
+      - name: Set up pnpm
+        id: setup-pnpm
+        if: ${{ steps.toolchain.outputs.pnpm != '' }}
+        continue-on-error: true
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          dest: ${{ runner.tool_cache }}/setup-pnpm
+
+      # The lockfile-regen pass's credential for a CodeArtifact-backed
+      # registry; no-ops where `CODEARTIFACT_ROLE` is unset. Runs after
+      # `Set up pnpm`, so its bootstrap install never resolves through
+      # the registry this step configures, and with the
+      # default-branch checkout in place, so the action is the default
+      # branch's copy and never a PR head's. The regen step starts its
+      # script without the credentials this leaves in the job's
+      # environment (see the header). Like `Set up Node`, a failure here,
+      # such as a failed role assumption, skips only the lockfile-regen
+      # pass.
+      - name: Authenticate against CodeArtifact
+        id: codeartifact-auth
+        if: ${{ steps.node-lockfile.outputs.present == 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/codeartifact-auth
+        with:
+          role: ${{ vars.CODEARTIFACT_ROLE }}
 
       - name: Rebase eligible PRs
         env:
@@ -384,8 +742,21 @@ jobs:
         run: |
           set -euo pipefail
 
+          # The App token reaches only `gh` and, through remote_git, the
+          # git commands that reach origin, each in that command's own
+          # environment; no other command here has it. Its credential
+          # helper answers only for the github.com host, so a git config
+          # that redirects origin elsewhere is never handed the token.
+          export -n GH_TOKEN
+          gh() { GH_TOKEN="$GH_TOKEN" command gh "$@"; }
+          remote_git() {
+            APP_TOKEN="$GH_TOKEN" command git -c credential.helper= \
+              -c 'credential.helper=!f() { [ "$1" = get ] || return 0; host=; while IFS== read -r key value; do [ "$key" != host ] || host="$value"; done; [ "$host" = github.com ] || return 0; printf "username=x-access-token\npassword=%s\n" "$APP_TOKEN"; }; f' \
+              "$@"
+          }
+
           # Always rebase against the latest origin/$BASE_BRANCH.
-          git fetch origin "$BASE_BRANCH"
+          remote_git fetch origin "$BASE_BRANCH"
 
           OWNER="${REPO%/*}"
           NAME="${REPO#*/}"
@@ -407,21 +778,19 @@ jobs:
             fi
             echo "Slash command /rebase on PR #$COMMENT_PR_NUMBER"
             # Query just the commenting PR. Same field set as the sweep
-            # query so the jq filter and loop are reused unchanged.
+            # query, plus the state and base branch that query selects on.
             PRS_JSON=$(gh api graphql -f query='
               query($owner: String!, $name: String!, $number: Int!) {
                 repository(owner: $owner, name: $name) {
                   pullRequest(number: $number) {
                     number
+                    state
                     isDraft
                     mergeStateStatus
                     headRefName
                     headRepositoryOwner { login }
                     baseRefName
                     author { login }
-                    commits(last: 1) {
-                      nodes { commit { author { user { login } } } }
-                    }
                     labels(first: 50) { nodes { name } }
                   }
                 }
@@ -429,21 +798,23 @@ jobs:
 
             # Reshape `pullRequest` (single object) into the same
             # `pullRequests.nodes[]` array shape the sweep query returns,
-            # and drop it if it does not target the base branch (the slash
-            # command can land on any PR). The mergeStateStatus filter is
-            # NOT applied here: an explicit `/rebase` should rebase even a
+            # and drop it if it is not open or does not target the base
+            # branch (the slash command can land on any PR, a closed one
+            # whose branch is deleted included). The mergeStateStatus filter
+            # is NOT applied here: an explicit `/rebase` should rebase even a
             # CLEAN PR if it is behind the base, and the `is-ancestor`
             # short-circuit in the loop already skips PRs not behind base.
             #
             # The Dependabot-author exclusion (applied in the sweep jq
             # filter below) is deliberately NOT applied here: `/rebase` is
             # an explicit human override and MUST act on a Dependabot PR
-            # too. The `author` / `commits` fields are fetched so the field
-            # set stays parallel with the sweep query, but this jq filter
-            # omits the author `select(...)`.
+            # too. The `author` field is fetched so the field set stays
+            # parallel with the sweep query, but this jq filter omits the
+            # author `select(...)`.
             mapfile -t CANDIDATES < <(echo "$PRS_JSON" | jq -r --arg base "$BASE_BRANCH" '
               .data.repository.pullRequest
               | select(. != null)
+              | select(.state == "OPEN")
               | select(.baseRefName == $base)
               | select(.isDraft == false)
               | select([.labels.nodes[].name] | index("do-not-merge") | not)
@@ -473,40 +844,26 @@ jobs:
                       headRefName
                       headRepositoryOwner { login }
                       author { login }
-                      commits(last: 1) {
-                        nodes { commit { author { user { login } } } }
-                      }
                       labels(first: 50) { nodes { name } }
                     }
                   }
                 }
               }' -f owner="$OWNER" -f name="$NAME" -f base="$BASE_BRANCH")
 
-            # Exclude Dependabot-authored PRs from routine behind-main
-            # rebasing UNLESS a non-Dependabot actor has already pushed to
-            # the branch. Rationale: while Dependabot still owns the PR,
-            # force-pushing a rebase (a) makes Dependabot stop managing the
-            # PR (it will no longer recreate/supersede/auto-update it) and
-            # (b) re-triggers every required check for no benefit. Once a
-            # human has pushed, Dependabot has ALREADY stopped managing the
-            # PR, so the PR now needs rebasing like any human PR and the
-            # exclusion lifts.
-            #
-            # Detection: a Dependabot PR has `author.login == "dependabot"`.
-            # "Has a non-Dependabot actor pushed" is read from the HEAD
-            # commit author login: Dependabot authors its commits as
-            # `dependabot[bot]` (note the differing form -- the PR author is
-            # `dependabot`, the commit author is `dependabot[bot]`), and that
-            # author login survives our own auto-rebase force-push (which
-            # only rewrites the committer, not the author). So the PR is
-            # still Dependabot-managed iff the head commit author is
-            # `dependabot[bot]`; any other value (a human login, or a null
-            # `user` for an unmapped email) means a non-Dependabot push and
-            # the PR is no longer excluded.
+            # Exclude every PR Dependabot created
+            # (`author.login == "dependabot"`) from routine behind-main
+            # rebasing, whatever commits it carries: the lockfile commit
+            # the regen pass below puts on top of Dependabot's, or a
+            # person's, does not lift the exclusion. Force-pushing a rebase
+            # rewrites Dependabot's commit, after which Dependabot by
+            # default stops rebasing the PR, and re-runs every required
+            # check of a PR that may not be green. The REST-merge pass
+            # below rebases a green one no person has taken over, and no
+            # other.
             #
             # IMPORTANT: this exclusion is scoped to routine behind-main
             # rebasing. The lockfile-regen pass below is EXEMPT and must act
-            # regardless of author, including on Dependabot PRs --
+            # on Dependabot PRs too, all but those a person has taken over --
             # Dependabot caused the lockfile desync and cannot get us out of
             # it. That pass layers on top of this filter with the exemption
             # made explicit; do not fold it into this select.
@@ -515,11 +872,7 @@ jobs:
               | select(.isDraft == false)
               | select(.mergeStateStatus == "BEHIND" or .mergeStateStatus == "BLOCKED")
               | select([.labels.nodes[].name] | index("do-not-merge") | not)
-              | select(
-                  (.author.login != "dependabot")
-                  or
-                  ((.commits.nodes[0].commit.author.user.login // "") != "dependabot[bot]")
-                )
+              | select(.author.login != "dependabot")
               | "\(.number)\t\(.headRefName)\t\(.headRepositoryOwner.login)"
             ')
           fi
@@ -546,7 +899,7 @@ jobs:
             # `git fetch origin "$HEAD_REF"`: if a tag in the repo happens
             # to share the branch name, the bare form silently fetches the
             # tag instead of the branch.
-            git fetch origin "refs/heads/$HEAD_REF:refs/remotes/origin/$HEAD_REF"
+            remote_git fetch origin "refs/heads/$HEAD_REF:refs/remotes/origin/$HEAD_REF"
             EXPECTED_SHA=$(git rev-parse "origin/$HEAD_REF")
 
             # mergeStateStatus=BLOCKED is overloaded: it can mean behind,
@@ -566,10 +919,34 @@ jobs:
             git checkout -B "auto-rebase-$PR_NUMBER" --no-track "origin/$HEAD_REF"
 
             if git rebase "origin/$BASE_BRANCH"; then
-              # --force-with-lease=<ref>:<expected> rejects the push if a
-              # concurrent author push has moved origin/$HEAD_REF since we
-              # read it, instead of clobbering their work.
-              if git push --force-with-lease="$HEAD_REF:$EXPECTED_SHA" origin "HEAD:refs/heads/$HEAD_REF"; then
+              # --force-with-lease=<ref>:<expected> rejects either push
+              # below, the deletion or the rebased head, if a concurrent
+              # author push has moved origin/$HEAD_REF since we read it,
+              # instead of clobbering their work.
+              if [ "$(git rev-parse HEAD)" = "$(git rev-parse "origin/$BASE_BRANCH")" ]; then
+                # The rebase left no commit of the PR's. Force-pushing the
+                # base's tip would make GitHub close the PR without a word
+                # and leave its branch behind as a copy of the base.
+                if remote_git push --force-with-lease="$HEAD_REF:$EXPECTED_SHA" origin ":refs/heads/$HEAD_REF"; then
+                  echo "PR #$PR_NUMBER: its changes are already on $BASE_BRANCH; deleted $HEAD_REF"
+                  if ! gh pr comment "$PR_NUMBER" --repo "$REPO" \
+                    --body "The changes in this pull request are already on \`$BASE_BRANCH\`, so this run deleted its branch and closed it."; then
+                    echo "::warning::PR #$PR_NUMBER: could not comment that its branch was deleted"
+                  fi
+                  # GitHub closes a PR whose head branch is deleted, but not
+                  # necessarily by now; `gh pr close` succeeds without
+                  # acting on a PR that is already closed.
+                  if ! gh pr close "$PR_NUMBER" --repo "$REPO"; then
+                    echo "::warning::PR #$PR_NUMBER: could not close it after deleting its branch"
+                  fi
+                elif ! CURRENT_SHA=$(remote_git ls-remote origin "refs/heads/$HEAD_REF" | cut -f1); then
+                  echo "PR #$PR_NUMBER: could not delete $HEAD_REF, read at $EXPECTED_SHA, nor read the commit it now holds; skipping"
+                elif [ "$CURRENT_SHA" = "$EXPECTED_SHA" ]; then
+                  echo "PR #$PR_NUMBER: deletion of $HEAD_REF rejected, though it still holds $EXPECTED_SHA; skipping"
+                else
+                  echo "PR #$PR_NUMBER: $HEAD_REF moved during this run, from $EXPECTED_SHA to ${CURRENT_SHA:-no commit (deleted)}; not deleting it"
+                fi
+              elif remote_git push --force-with-lease="$HEAD_REF:$EXPECTED_SHA" origin "HEAD:refs/heads/$HEAD_REF"; then
                 echo "PR #$PR_NUMBER: rebased and force-pushed"
               else
                 echo "PR #$PR_NUMBER: push rejected (lease lost or auth); skipping"
@@ -590,9 +967,24 @@ jobs:
       # on a DIFFERENT trigger (the dependency-install-gate's
       # `install-gate-required` check failing) and on a DIFFERENT
       # candidate set (any author, including Dependabot). See the header
-      # comment.
+      # comment. Skipped where the default branch has no regen script, no
+      # toolchain-versions.sh or no install-dasel.sh, where
+      # toolchain-versions.sh rejected a Node or pnpm pin on the default
+      # branch, or where
+      # `Read the toolchain versions`, `Set up Node`, `Set up pnpm` or
+      # `Authenticate against CodeArtifact` failed; the REST-merge pass
+      # after it runs either way.
       # ---------------------------------------------------------------
       - name: Regenerate desynced lockfiles on gate-red PRs
+        id: lockfile-regen
+        if: >-
+          steps.regen-script.outputs.path != '' &&
+          steps.toolchain.outcome != 'failure' &&
+          steps.toolchain.outputs.node_rejected != 'true' &&
+          steps.toolchain.outputs.pnpm_rejected != 'true' &&
+          steps.setup-node.outcome != 'failure' &&
+          steps.setup-pnpm.outcome != 'failure' &&
+          steps.codeartifact-auth.outcome != 'failure'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
@@ -602,22 +994,59 @@ jobs:
           BASE_BRANCH: main
           INSTALL_GATE_WORKFLOW: dependency-install-gate
           INSTALL_GATE_CHECK: install-gate-required
+          # The default branch's copy of the regen script.
+          REGEN: ${{ steps.regen-script.outputs.path }}
+          # The default branch's copy of toolchain-versions.sh, which the
+          # regen script runs against each PR head to read that PR's root
+          # pnpm.
+          TOOLCHAIN: ${{ steps.regen-script.outputs.toolchain }}
+          # The default branch's copy of install-dasel.sh, which the regen
+          # script runs where a PR head tracks a pnpm lockfile and no dasel
+          # is on PATH.
+          DASEL_INSTALLER: ${{ steps.regen-script.outputs.dasel }}
         run: |
           set -euo pipefail
 
           OWNER="${REPO%/*}"
           NAME="${REPO#*/}"
-          REGEN="$GITHUB_WORKSPACE/.github/scripts/auto-rebase-lockfile-regen.sh"
 
-          git fetch origin "$BASE_BRANCH"
+          # Every git command here and in the steps after this one ignores
+          # hooks and the user, XDG and system git config, so none a PR
+          # head's pnpmfile wrote would apply to it, were the user the regen
+          # runs it as able to write them.
+          git() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 command git -c core.hooksPath=/dev/null "$@"; }
+          # The App token reaches only `gh` and, through remote_git, the
+          # git commands that reach origin, each in that command's own
+          # environment; no other command here has it. Its credential
+          # helper answers only for the github.com host, so a git config
+          # that redirects origin elsewhere is never handed the token.
+          export -n GH_TOKEN
+          gh() { GH_TOKEN="$GH_TOKEN" command gh "$@"; }
+          remote_git() {
+            APP_TOKEN="$GH_TOKEN" git -c credential.helper= \
+              -c 'credential.helper=!f() { [ "$1" = get ] || return 0; host=; while IFS== read -r key value; do [ "$key" != host ] || host="$value"; done; [ "$host" = github.com ] || return 0; printf "username=x-access-token\npassword=%s\n" "$APP_TOKEN"; }; f' \
+              "$@"
+          }
+
+          # Read before the first regen runs, so no PR's regen can change a
+          # later one's scripts by rewriting a copy: every PR's regen runs
+          # this text, never the file, and reads its root pnpm, and installs
+          # dasel, with fresh files holding the toolchain script's and the
+          # installer's text.
+          REGEN_SCRIPT="$(cat "$REGEN")"
+          TOOLCHAIN_SCRIPT="$(cat "$TOOLCHAIN")"
+          DASEL_INSTALLER_SCRIPT="$(cat "$DASEL_INSTALLER")"
+
+          remote_git fetch origin "$BASE_BRANCH"
 
           # For the `/rebase` slash command, scope the regen pass to the
           # single commenting PR (same scoping as the rebase pass); every
           # other trigger sweeps all open PRs. We enumerate the candidate
           # PR(s) with the conclusion of their dependency-install-gate
           # aggregate check run (the gate the lockfile desync fails). The
-          # regen pass runs ONLY on PRs whose aggregate check is FAILURE
-          # -- that is the "gate-red-from-lockfile-desync" trigger. The
+          # regen pass runs ONLY on PRs whose aggregate check completed
+          # without passing -- that is the
+          # "gate-red-from-lockfile-desync" trigger. The
           # script itself re-confirms the desync (and that it is
           # lockfile-ONLY) before changing anything, so the check-run
           # filter is just a cheap pre-gate to avoid replaying lockfiles on
@@ -626,8 +1055,12 @@ jobs:
           # NOTE: NO Dependabot-author exclusion and NO BEHIND/BLOCKED
           # filter here -- this path is exempt from both (a green-branch
           # gate failure is not behind base, and Dependabot PRs are exactly
-          # the ones that need this). The only skips are draft and the
-          # `do-not-merge` human escape hatch.
+          # the ones that need this). Of the gate-red PRs open against the
+          # base branch, the candidate filters drop only drafts, those
+          # carrying the `do-not-merge` human escape hatch, and,
+          # in a sweep, a Dependabot PR a person has taken over, as the
+          # header defines it. A `/rebase` comment is a person's explicit
+          # request, and acts on that one too.
           if [ "$EVENT_NAME" = "issue_comment" ]; then
             if ! grep -qE '^[[:space:]]*/rebase[[:space:]]*$' <<< "$COMMENT_BODY"; then
               echo "No standalone /rebase command; skipping lockfile-regen pass."
@@ -638,6 +1071,7 @@ jobs:
                 repository(owner: $owner, name: $name) {
                   pullRequest(number: $number) {
                     number
+                    state
                     isDraft
                     headRefName
                     headRepositoryOwner { login }
@@ -652,9 +1086,13 @@ jobs:
                   }
                 }
               }' -f owner="$OWNER" -f name="$NAME" -F number="$COMMENT_PR_NUMBER")
+            # The rebase pass may have closed this PR and deleted its branch
+            # earlier in this job, so keep it only while it is open, as the
+            # sweep query below does.
             CANDIDATES_RAW=$(echo "$REGEN_JSON" | jq -c --arg base "$BASE_BRANCH" '
               .data.repository.pullRequest
               | select(. != null)
+              | select(.state == "OPEN")
               | select(.baseRefName == $base)
               | [.]')
           else
@@ -665,9 +1103,18 @@ jobs:
                     nodes {
                       number
                       isDraft
+                      author { login }
                       headRefName
+                      headRefOid
                       headRepositoryOwner { login }
                       labels(first: 50) { nodes { name } }
+                      allCommits: commits(first: 100) {
+                        totalCount
+                        nodes { commit {
+                          author { name email user { login } }
+                          committer { name email user { login } }
+                        } }
+                      }
                       commits(last: 1) {
                         nodes { commit { statusCheckRollup { contexts(first: 100) {
                           nodes { __typename
@@ -682,25 +1129,42 @@ jobs:
               .data.repository.pullRequests.nodes')
           fi
 
-          # Keep PRs that are not draft, not do-not-merge, and whose
-          # dependency-install-gate aggregate CheckRun concluded FAILURE.
+          # Keep PRs that are not draft, not do-not-merge, not taken over
+          # by a person where that is a sweep's to respect, and whose
+          # dependency-install-gate aggregate CheckRun completed without
+          # passing: a conclusion other than SUCCESS, NEUTRAL or SKIPPED,
+          # which is null until the run completes.
           # The install-gate workflow name and the aggregate check name
           # come from the rendered placeholders so the filter tracks the
-          # repo's actual gate.
+          # repo's actual gate. The last field is the head commit judged,
+          # for a sweep's Dependabot PR alone.
           mapfile -t CANDIDATES < <(echo "$CANDIDATES_RAW" | jq -r \
-            --arg gate "$INSTALL_GATE_WORKFLOW" --arg check "$INSTALL_GATE_CHECK" '
+            --arg gate "$INSTALL_GATE_WORKFLOW" --arg check "$INSTALL_GATE_CHECK" \
+            --arg event "$EVENT_NAME" \
+            --arg bot_name "macos-setup-auto-rebase[bot]" --arg bot_email "macos-setup-auto-rebase[bot]@users.noreply.github.com" '
+            def by_dependabot: (.user.login // "") == "dependabot[bot]";
+            def by_github: .name == "GitHub" and .email == "noreply@github.com";
+            def by_job: .name == $bot_name and .email == $bot_email;
+            def dependabots: (.author | by_dependabot)
+              and (.committer | by_dependabot or by_github or by_job);
+            def jobs: (.author | by_job) and (.committer | by_job);
+            def taken_over: .allCommits
+              | .totalCount != (.nodes | length)
+                or any(.nodes[].commit; (dependabots or jobs) | not);
             .[]
             | select(.isDraft == false)
             | select([.labels.nodes[].name] | index("do-not-merge") | not)
+            | ($event != "issue_comment" and .author.login == "dependabot") as $gated
+            | select(($gated and taken_over) | not)
             | select(
-                [ .commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
+                any(.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
                   | select(.__typename == "CheckRun")
                   | select(.name == $check)
                   | select((.checkSuite.workflowRun.workflow.name // "") == $gate)
-                  | .conclusion ]
-                | index("FAILURE")
+                  | .conclusion;
+                  . != null and (IN("SUCCESS", "NEUTRAL", "SKIPPED") | not))
               )
-            | "\(.number)\t\(.headRefName)\t\(.headRepositoryOwner.login)"
+            | "\(.number)\t\(.headRefName)\t\(.headRepositoryOwner.login)\t\(if $gated then .headRefOid else "" end)"
           ')
 
           if [ "${#CANDIDATES[@]}" -eq 0 ]; then
@@ -708,10 +1172,426 @@ jobs:
             exit 0
           fi
 
+          # The regen script runs every npm and pnpm command against a PR
+          # head as REGEN_USER, which this step creates: a system user in
+          # no group but its own, with no sudo rights, home or login shell,
+          # whose PATH is REGEN_TOOLCHAIN, the copies of node, npm and pnpm
+          # this step makes, followed by /usr/bin and /bin. Before any PR's
+          # regen, the step checks as that user that it cannot run sudo,
+          # cannot write REGEN_TOOLCHAIN or anything in it, and cannot write
+          # RUNNER_TEMP, the runner's file-command files, the checkout's
+          # .git/config or .git/hooks, REGEN_WORK_DIR, /usr/bin, /bin, a
+          # directory on PATH, an entry in one, a link an entry's
+          # resolution passes through or what it resolves to, or any
+          # directory above one of them or REGEN_TOOLCHAIN. Where it can,
+          # or the user or the copies cannot be made, the pass is skipped
+          # before any PR's regen. After each PR's regen, the step kills
+          # every process the user owns before its next git command.
+          REGEN_USER=lockfile-regen
+          if id -u "$REGEN_USER" >/dev/null 2>&1; then
+            echo "::error::A user named $REGEN_USER already exists, so the regen cannot run as a user this step created; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          if ! sudo -n useradd --system --user-group --no-create-home --home-dir /nonexistent \
+            --shell /usr/sbin/nologin "$REGEN_USER"; then
+            echo "::error::Could not create the user $REGEN_USER the regen runs as; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          # Denied cron and at, so no job it schedules starts a process after
+          # the regen's processes are killed.
+          if ! printf '%s\n' "$REGEN_USER" | sudo -n tee -a /etc/cron.deny /etc/at.deny >/dev/null; then
+            echo "::error::Could not deny $REGEN_USER cron and at; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          # REGEN_ROOT, which root owns and only root can write, holds
+          # REGEN_TOOLCHAIN, root's copies of the node and npm on PATH and of
+          # the pnpm on PATH where `Set up pnpm` installed it, and
+          # REGEN_WORK_DIR, which this step's user owns, where the regen
+          # script makes the tree npm and pnpm run in and installs a pinned
+          # pnpm. npm and pnpm are copied with the package trees they run
+          # from, and the copy is refused where a symlink in it leads out of
+          # REGEN_ROOT, its symlinks cannot be listed, or a copy reports
+          # another version than its original does. REGEN_ROOT is removed
+          # when the step ends.
+          REGEN_ROOT=""
+          remove_regen_root() {
+            if [ -n "$REGEN_ROOT" ] && ! sudo -n rm -rf -- "$REGEN_ROOT"; then
+              echo "::warning::could not remove $REGEN_ROOT"
+            fi
+          }
+          trap remove_regen_root EXIT
+          if ! regen_root="$(sudo -n mktemp -d /lockfile-regen.XXXXXX)"; then
+            echo "::error::Could not make the directory the regen's toolchain is copied into; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          REGEN_ROOT="$regen_root"
+          REGEN_TOOLCHAIN="$REGEN_ROOT/toolchain"
+          REGEN_WORK_DIR="$REGEN_ROOT/work"
+          if ! node_path="$(command -v node)" || ! node_path="$(readlink -f "$node_path")" ||
+            ! npm_cli="$(command -v npm)" || ! npm_cli="$(readlink -f "$npm_cli")" ||
+            [ "${npm_cli##*/}" != npm-cli.js ] ||
+            ! regen_root_real="$(readlink -f -- "$REGEN_ROOT")"; then
+            echo "::error::Could not find the node and npm on PATH to copy into $REGEN_TOOLCHAIN; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          # Each tool copied, and the original its copy must report the
+          # version of.
+          tools=(node npm)
+          originals=("$node_path" "$npm_cli")
+          pnpm_dest="${RUNNER_TOOL_CACHE:+$RUNNER_TOOL_CACHE/setup-pnpm}"
+          pnpm_path="$(command -v pnpm)" || pnpm_path=""
+          if [ -n "$pnpm_dest" ] && [ -n "$pnpm_path" ]; then
+            case "$pnpm_path" in
+              "$pnpm_dest"/*)
+                tools+=(pnpm)
+                originals+=("$pnpm_path")
+                ;;
+            esac
+          fi
+          if ! sudo -n chmod 755 "$REGEN_ROOT" ||
+            ! sudo -n mkdir -m 755 -- "$REGEN_TOOLCHAIN" "$REGEN_TOOLCHAIN/lib" "$REGEN_WORK_DIR" ||
+            ! sudo -n chown -- "$(id -u):$(id -g)" "$REGEN_WORK_DIR" ||
+            ! sudo -n cp -- "$node_path" "$REGEN_TOOLCHAIN/node" ||
+            ! sudo -n cp -R -- "$(dirname "$(dirname "$npm_cli")")" "$REGEN_TOOLCHAIN/lib/npm" ||
+            ! sudo -n ln -s -- lib/npm/bin/npm-cli.js "$REGEN_TOOLCHAIN/npm" ||
+            { [ "${tools[*]}" = "node npm pnpm" ] &&
+              { ! sudo -n cp -R -- "$pnpm_dest" "$REGEN_TOOLCHAIN/lib/pnpm" ||
+                ! sudo -n ln -s -- "lib/pnpm/${pnpm_path#"$pnpm_dest"/}" "$REGEN_TOOLCHAIN/pnpm"; }; }; then
+            echo "::error::Could not copy node, npm and pnpm into $REGEN_TOOLCHAIN; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          # A pnpm store under the pnpm copied keeps, in projects/, a link to
+          # each project installed from it, the job's checkout among them.
+          # pnpm reads those links only to prune the store, so the copy
+          # drops them rather than leading out of REGEN_ROOT.
+          if ! sudo -n find "$REGEN_TOOLCHAIN" -type d -path '*/store/v*/projects' -prune -exec rm -rf -- {} +; then
+            echo "::error::Could not remove the pnpm store's project links from $REGEN_TOOLCHAIN; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          # The links are listed as root, so a directory of the copy this
+          # step's user cannot read hides none of them. A link this step's
+          # user cannot resolve counts as leading out, and the loop exits 3
+          # on the first link out, so any other failure is the listing's.
+          link_scan=0
+          sudo -n find "$REGEN_TOOLCHAIN" -type l -print0 |
+            while IFS= read -r -d '' link; do
+              if ! target="$(readlink -f -- "$link")"; then
+                target=""
+              fi
+              case "$target" in
+                "$regen_root_real"/*) ;;
+                *)
+                  echo "::error::$link, in the regen's toolchain, leads out of $REGEN_ROOT; skipping the lockfile-regen pass."
+                  exit 3
+                  ;;
+              esac
+            done || link_scan=$?
+          case "$link_scan" in
+            0) ;;
+            3) exit 0 ;;
+            *)
+              echo "::error::Could not list the links in $REGEN_TOOLCHAIN; skipping the lockfile-regen pass."
+              exit 0
+              ;;
+          esac
+          # sudo keeps this user's HOME, whose config REGEN_USER cannot
+          # read, so each copy runs with no environment but its PATH and a
+          # HOME that does not exist.
+          as_regen=(sudo -n -u "$REGEN_USER" -- env -i "PATH=$REGEN_TOOLCHAIN" HOME=/nonexistent)
+          for i in "${!tools[@]}"; do
+            if ! want="$(cd / && "${originals[$i]}" --version 2>/dev/null)" ||
+              ! got="$(cd / && "${as_regen[@]}" "${tools[$i]}" --version 2>/dev/null)" ||
+              [ "$got" != "$want" ]; then
+              echo "The original ${tools[$i]} printed $want; the copy, run as $REGEN_USER, printed:"
+              (cd / && "${as_regen[@]}" "${tools[$i]}" --version 2>&1) || true
+              echo "::error::$REGEN_USER cannot run the copy of ${tools[$i]} in $REGEN_TOOLCHAIN as its original runs; skipping the lockfile-regen pass."
+              exit 0
+            fi
+          done
+          export REGEN_TOOLCHAIN REGEN_WORK_DIR
+          # A hosted runner image leaves /opt and the tool cache under it,
+          # where `Set up Node` and `Set up pnpm` install node, npm and
+          # pnpm and put them on PATH, writable by every user. It leaves
+          # other directories on PATH, such as /usr/local/bin, writable by
+          # every user too, and links from some into trees writable by
+          # every user, as /usr/local/.ghcup/bin links into the rest of
+          # /usr/local/.ghcup, so the check below would skip the pass on
+          # every hosted run. A later command runs whatever a name in a
+          # directory on PATH resolves to, so LOCKED collects, for each
+          # absolute directory on PATH, that directory and what it resolves
+          # to, and for each entry in it every link its resolution passes
+          # through and the path it resolves to, each with every directory
+          # above it. Group and other write are removed, with everything
+          # under it but the links, which are not followed, from /opt, the
+          # tool cache, and each path in LOCKED REGEN_USER can write that
+          # has no directory above it REGEN_USER can write; a tool cache
+          # under /opt is covered by /opt's. A sticky directory, such as
+          # /tmp, is shared scratch other steps write, so it keeps its own
+          # write bits wherever it is, and where it is in LOCKED the check
+          # below skips the pass.
+          toolchain_trees=()
+          for tree in /opt "${RUNNER_TOOL_CACHE:-}"; do
+            case "$tree" in
+              "" | /opt/*) continue ;;
+            esac
+            if [ -d "$tree" ]; then
+              toolchain_trees+=("$tree")
+            fi
+          done
+          LOCKED=()
+          # Adds $1 and every directory above it to LOCKED. A path holding a
+          # newline fails it, since the paths REGEN_USER can write come
+          # back one per line.
+          lock_path() {
+            local p="$1"
+            case "$p" in
+              *$'\n'*) return 1 ;;
+            esac
+            while [ -n "$p" ]; do
+              LOCKED+=("$p")
+              p="${p%/*}"
+            done
+            LOCKED+=(/)
+          }
+          # Adds to LOCKED, with lock_path, each link a lookup of $1, an
+          # absolute path, passes through, a directory link anywhere in it
+          # or in a link's target included, and the path it resolves to or,
+          # where that does not exist, the nearest directory above it that
+          # does, since a user that can write that directory can create what
+          # the link names. The lookup is resolved one component at a time,
+          # each link's target taking its place, and fails on more than 40
+          # links.
+          lock_resolved() {
+            local todo="$1" cur="" comp next link hops=0
+            while [ -n "$todo" ]; do
+              case "$todo" in
+                */*)
+                  comp="${todo%%/*}"
+                  todo="${todo#*/}"
+                  ;;
+                *)
+                  comp="$todo"
+                  todo=""
+                  ;;
+              esac
+              case "$comp" in
+                "" | .) continue ;;
+                ..)
+                  cur="${cur%/*}"
+                  continue
+                  ;;
+              esac
+              next="$cur/$comp"
+              if [ -L "$next" ]; then
+                hops=$((hops + 1))
+                if [ "$hops" -gt 40 ]; then
+                  return 1
+                fi
+                lock_path "$next" || return 1
+                link="$(readlink -- "$next")" || return 1
+                case "$link" in
+                  /*) cur="" ;;
+                esac
+                todo="$link${todo:+/$todo}"
+              elif [ -e "$next" ]; then
+                cur="$next"
+              else
+                break
+              fi
+            done
+            lock_path "${cur:-/}"
+          }
+          # Prints each path in LOCKED REGEN_USER can write, one per line,
+          # leaving out sticky directories when $1 is `nonsticky`.
+          locked_writable() {
+            local writable_test='[ -w "$p" ]'
+            if [ "$1" = nonsticky ]; then
+              writable_test='[ -w "$p" ] && [ ! -k "$p" ]'
+            fi
+            printf '%s\0' ${LOCKED[@]+"${LOCKED[@]}"} | sort -zu |
+              (cd / && sudo -n -u "$REGEN_USER" -- xargs -0 bash -c \
+                "for p do if $writable_test; then printf '%s\n' \"\$p\"; fi; done" bash)
+          }
+          lock_failed=""
+          scanned=()
+          restore_globs="$(shopt -p nullglob dotglob || true)"
+          shopt -s nullglob dotglob
+          IFS=: read -r -a path_dirs <<< "$PATH"
+          for dir in "${path_dirs[@]}"; do
+            case "$dir" in
+              /*) ;;
+              *) continue ;;
+            esac
+            if ! lock_path "$dir" || ! lock_resolved "$dir"; then
+              lock_failed=1
+              break
+            fi
+            if [ ! -d "$dir" ]; then
+              continue
+            fi
+            if [ ! -r "$dir" ] || [ ! -x "$dir" ] || ! real_dir="$(readlink -f -- "$dir")"; then
+              lock_failed=1
+              break
+            fi
+            for seen in ${scanned[@]+"${scanned[@]}"}; do
+              if [ "$seen" = "$real_dir" ]; then
+                continue 2
+              fi
+            done
+            scanned+=("$real_dir")
+            for entry in "$real_dir"/*; do
+              if [ -L "$entry" ]; then
+                lock_resolved "$entry" || lock_failed=1
+              else
+                lock_path "$entry" || lock_failed=1
+              fi
+            done
+            if [ -n "$lock_failed" ]; then
+              break
+            fi
+          done
+          eval "$restore_globs"
+          if [ -n "$lock_failed" ]; then
+            echo "::error::Could not resolve the directories on PATH and the entries in them; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          if ! lock_writable="$(locked_writable nonsticky)"; then
+            echo "::error::Could not find what $REGEN_USER can write of the directories on PATH and what their entries resolve to; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          lock_real=()
+          while IFS= read -r path; do
+            if [ -z "$path" ]; then
+              continue
+            fi
+            if ! real="$(readlink -f -- "$path")" || [ "$real" = / ]; then
+              echo "::error::Could not remove group and other write from $path; skipping the lockfile-regen pass."
+              exit 0
+            fi
+            lock_real+=("$real")
+          done <<< "$lock_writable"
+          # Each path in lock_real with no directory above it in lock_real,
+          # once, and not under a tree already in toolchain_trees.
+          for path in ${lock_real[@]+"${lock_real[@]}"}; do
+            for above in ${lock_real[@]+"${lock_real[@]}"} ${toolchain_trees[@]+"${toolchain_trees[@]}"}; do
+              case "$path" in
+                "$above"/*) continue 2 ;;
+              esac
+            done
+            for tree in ${toolchain_trees[@]+"${toolchain_trees[@]}"}; do
+              if [ "$tree" = "$path" ]; then
+                continue 2
+              fi
+            done
+            toolchain_trees+=("$path")
+          done
+          if [ "${#toolchain_trees[@]}" -gt 0 ] &&
+            ! sudo -n find -H "${toolchain_trees[@]}" ! -type l ! \( -type d -perm -1000 \) \
+              -exec chmod go-w {} +; then
+            echo "::error::Could not remove group and other write from ${toolchain_trees[*]}; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          # The PATH the regen script runs npm and pnpm with as REGEN_USER
+          # puts /usr/bin and /bin after REGEN_TOOLCHAIN, so the check
+          # covers them whether or not this job's PATH names them. Each path
+          # in LOCKED is checked too, sticky directories included.
+          guarded=("${RUNNER_TEMP:-}" "${GITHUB_ENV:-}" "${GITHUB_PATH:-}" "${GITHUB_OUTPUT:-}" \
+            "${GITHUB_STATE:-}" "${GITHUB_STEP_SUMMARY:-}" "$PWD/.git/config" "$PWD/.git/hooks" \
+            "$REGEN_TOOLCHAIN" "$REGEN_WORK_DIR" /usr/bin /bin)
+          writable=()
+          if ! lock_writable="$(locked_writable all)"; then
+            echo "::error::Could not check what $REGEN_USER can write of the directories on PATH and what their entries resolve to; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          while IFS= read -r path; do
+            if [ -n "$path" ]; then
+              writable+=("$path")
+            fi
+          done <<< "$lock_writable"
+          # Every path in REGEN_TOOLCHAIN is listed as root and tested as
+          # REGEN_USER, from /, since that user cannot enter this checkout.
+          if ! found="$(sudo -n find "$REGEN_TOOLCHAIN" -print0 |
+            (cd / && sudo -n -u "$REGEN_USER" -- xargs -0 bash -c \
+              'for p do if [ -w "$p" ]; then printf "%s\n" "$p"; fi; done' bash))"; then
+            echo "::error::Could not check what $REGEN_USER can write in $REGEN_TOOLCHAIN; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          while IFS= read -r path; do
+            if [ -n "$path" ]; then
+              writable+=("$path")
+            fi
+          done <<< "$found"
+          for target in "${guarded[@]}"; do
+            while [ -n "$target" ]; do
+              if sudo -n -u "$REGEN_USER" -- test -w "$target"; then
+                writable+=("$target")
+              fi
+              if [ "$target" = / ] || [ "$target" = . ]; then
+                break
+              fi
+              target="$(dirname "$target")"
+            done
+          done
+          if [ "${#writable[@]}" -gt 0 ]; then
+            echo "::error::$REGEN_USER can write ${writable[*]}; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          if sudo -n -u "$REGEN_USER" -- sudo -n true >/dev/null 2>&1; then
+            echo "::error::$REGEN_USER can run sudo; skipping the lockfile-regen pass."
+            exit 0
+          fi
+          export REGEN_USER
+
+          # Kills every process REGEN_USER owns, in up to ten rounds, and
+          # succeeds once `pgrep -c` counts none. It runs after every
+          # regen, whatever its exit, since a regen script killed by a
+          # signal never runs its own kill. The kill is the shell's: the
+          # procps kill on ubuntu-latest rejects a pid of -1. A failed sudo
+          # or pgrep prints no count, so it fails rather than reads as none
+          # left.
+          contain_regen_user() {
+            local count
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+              sudo -n -u "$REGEN_USER" -- /bin/sh -c 'kill -9 -1' >/dev/null 2>&1 || true
+              count="$(sudo -n -- pgrep -c -u "$REGEN_USER" 2>/dev/null)" || true
+              if [ "$count" = 0 ]; then
+                return 0
+              fi
+              sleep 0.5
+            done
+            return 1
+          }
+
+          # Removes the current PR's toolchain-versions.sh and
+          # install-dasel.sh copies, whichever exist. Each iteration that
+          # creates one runs it before moving on, and the EXIT trap runs it
+          # when a step fails under `set -e` and ends the sweep
+          # mid-iteration.
+          remove_pr_copies() {
+            local copy
+            for copy in "$TOOLCHAIN_VERSIONS" "$INSTALL_DASEL"; do
+              if [ -n "$copy" ] && ! rm -f -- "$copy"; then
+                echo "::warning::could not remove the per-PR copy $copy"
+              fi
+            done
+            TOOLCHAIN_VERSIONS=""
+            INSTALL_DASEL=""
+          }
+          TOOLCHAIN_VERSIONS=""
+          INSTALL_DASEL=""
+          trap 'remove_pr_copies; remove_regen_root' EXIT
+
+          # Each PR examined that has no stale lockfile, or at least one a
+          # regen cannot repair, as `<number>@<head commit examined>`,
+          # space-separated: the step's `not_regenerable` output, which the
+          # REST-merge pass reads.
+          NOT_REGENERABLE=""
+
           for line in "${CANDIDATES[@]}"; do
             PR_NUMBER=$(echo "$line" | cut -f1)
             HEAD_REF=$(echo "$line" | cut -f2)
             HEAD_OWNER=$(echo "$line" | cut -f3)
+            JUDGED_OID=$(echo "$line" | cut -f4)
 
             if [ "$HEAD_OWNER" != "$OWNER" ]; then
               echo "PR #$PR_NUMBER: skipping lockfile-regen (head is a fork: $HEAD_OWNER)"
@@ -720,27 +1600,107 @@ jobs:
 
             echo "PR #$PR_NUMBER: $INSTALL_GATE_WORKFLOW $INSTALL_GATE_CHECK is red; checking for a lockfile-only desync on $HEAD_REF"
 
-            git fetch origin "refs/heads/$HEAD_REF:refs/remotes/origin/$HEAD_REF"
+            # This PR's toolchain-versions.sh and install-dasel.sh: files
+            # mktemp creates for it, holding the text read before any PR's
+            # regen ran.
+            if ! TOOLCHAIN_VERSIONS="$(mktemp "${RUNNER_TEMP}/toolchain-versions.XXXXXX")" ||
+              ! printf '%s\n' "$TOOLCHAIN_SCRIPT" > "$TOOLCHAIN_VERSIONS"; then
+              echo "PR #$PR_NUMBER: could not write the toolchain-versions.sh copy; skipping"
+              remove_pr_copies
+              continue
+            fi
+            if ! INSTALL_DASEL="$(mktemp "${RUNNER_TEMP}/install-dasel.XXXXXX")" ||
+              ! printf '%s\n' "$DASEL_INSTALLER_SCRIPT" > "$INSTALL_DASEL"; then
+              echo "PR #$PR_NUMBER: could not write the install-dasel.sh copy; skipping"
+              remove_pr_copies
+              continue
+            fi
+            export TOOLCHAIN_VERSIONS INSTALL_DASEL
+
+            remote_git fetch origin "refs/heads/$HEAD_REF:refs/remotes/origin/$HEAD_REF"
             EXPECTED_SHA=$(git rev-parse "origin/$HEAD_REF")
+            # The commits judged above end at JUDGED_OID; one pushed since
+            # may be a person's.
+            if [ -n "$JUDGED_OID" ] && [ "$EXPECTED_SHA" != "$JUDGED_OID" ]; then
+              echo "PR #$PR_NUMBER: $HEAD_REF moved during this run, from $JUDGED_OID to $EXPECTED_SHA; skipping lockfile-regen"
+              remove_pr_copies
+              continue
+            fi
 
             # Detach onto the PR head so we operate without claiming the
             # branch ref locally (same pattern as the rebase loop).
             git checkout -B "auto-regen-$PR_NUMBER" --no-track "origin/$HEAD_REF"
 
-            # The regen script mutates only the lockfiles in the working
-            # tree and signals via exit code:
+            # Of the working tree, the regen script writes only the
+            # regenerated lockfiles, and of .git only the config, which it
+            # writes back as it found it; its git commands are
+            # `git ls-files` and `git rev-parse`. It runs npm and pnpm as
+            # REGEN_USER and kills every process that user owns before it
+            # exits. It signals via exit code:
             #   0 -- one or more lockfiles regenerated and replay cleanly;
             #        commit + force-push.
             #   1 -- a lockfile is unfixable: its replay failed without
-            #        the desync signature, its regen failed or left the
-            #        replay red, `corepack enable` failed for it, or its
-            #        directory tracks both package-lock.json and
-            #        pnpm-lock.yaml; leave for a human.
-            #   3 -- nothing to do (no desync); leave alone.
+            #        the desync signature, or its regen failed or left the
+            #        replay red, each for a reason other than the registry
+            #        or network failure of 5, no pnpm can be run and nothing
+            #        pins one for it, a nested `packageManager` field cannot
+            #        be read or carries a malformed sha512 hash,
+            #        toolchain-versions.sh rejected the PR head's root pnpm
+            #        pin or failed, its pin is not a pnpm release version or
+            #        names one whose tarball does not match the pin's hash,
+            #        it is a symlink in the checkout and its regenerated
+            #        copy replays cleanly, or its directory tracks both
+            #        package-lock.json and pnpm-lock.yaml; commit nothing
+            #        and report the head in `not_regenerable`.
+            #   2 -- it ran no npm or pnpm: an input is missing, the
+            #        checkout's git config could not be read, or the tree
+            #        could not be copied; commit nothing.
+            #   3 -- nothing to do (no desync); commit nothing and report
+            #        the head in `not_regenerable`.
+            #   4 -- a process REGEN_USER owns survived, or the checkout's
+            #        git config could not be written back; the step deletes
+            #        the checkout's .git, runs no further git command and
+            #        fails, which skips the REST-merge pass. So does any
+            #        exit after which the step's own kill leaves a process
+            #        REGEN_USER owns, or cannot count them.
+            #   5 -- dasel or a pinned pnpm could not be installed, npm or
+            #        pnpm got no answer from the registry or the network, a
+            #        refused credential included, or a regenerated lockfile
+            #        that is no symlink could not be written into the
+            #        checkout, and no lockfile is unfixable; commit nothing.
+            #        None of these shows a lockfile a regen cannot fix, so
+            #        the head is not reported, and a later run asks again.
+            #
+            # The script takes the PR's root pnpm from TOOLCHAIN_VERSIONS,
+            # run against the PR head checkout, first running INSTALL_DASEL
+            # where the head tracks a pnpm lockfile and no dasel is on PATH,
+            # and the pnpm a lockfile pins below the root from the nearest
+            # package.json.
+            #
+            # The script runs npm and pnpm over the PR head's manifests,
+            # so it starts without the AWS session, the OIDC request
+            # variables, and the App token's environment variable: of the
+            # credentials in its environment it keeps only the
+            # package-manager configuration the CodeArtifact step wrote
+            # (see the header).
             set +e
-            bash "$REGEN"
+            env \
+              -u AWS_ACCESS_KEY_ID \
+              -u AWS_SECRET_ACCESS_KEY \
+              -u AWS_SESSION_TOKEN \
+              -u AWS_REGION \
+              -u AWS_DEFAULT_REGION \
+              -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+              -u ACTIONS_ID_TOKEN_REQUEST_URL \
+              -u GH_TOKEN \
+              bash <(printf '%s\n' "$REGEN_SCRIPT")
             REGEN_RC=$?
             set -e
+
+            if ! contain_regen_user; then
+              echo "::error::PR #$PR_NUMBER: a process $REGEN_USER owns may still be running after the regen."
+              REGEN_RC=4
+            fi
 
             if [ "$REGEN_RC" -eq 0 ]; then
               # The regen only rewrites tracked lockfiles, but stage any
@@ -748,9 +1708,11 @@ jobs:
               # (in practice the manifest is always unchanged here). The
               # list comes from `git diff` rather than a `git add` glob
               # pathspec, which is fatal when it matches no file -- an
-              # npm-only or pnpm-only repo lacks one lockfile name.
-              mapfile -t REGEN_FILES < <(git diff --name-only \
-                | grep -E '(^|/)(package-lock\.json|pnpm-lock\.yaml|package\.json)$' || true)
+              # npm-only or pnpm-only repo lacks one lockfile name. Paths
+              # are NUL-terminated, so git quotes none and the `$` anchor
+              # sees the path's last character.
+              mapfile -d '' -t REGEN_FILES < <(git diff -z --name-only \
+                | grep -zE '(^|/)(package-lock\.json|pnpm-lock\.yaml|package\.json)$' || true)
               # Name each package manager whose lockfile changed. `grep -q`
               # reads a here-string, not a pipe: it exits on its match, a
               # `printf` still writing into a pipe then dies of SIGPIPE, and
@@ -769,6 +1731,13 @@ jobs:
               if [ "$REGEN_PMS" = "npm and pnpm" ]; then
                 REGEN_NOUN="lockfiles"
               fi
+              # The message carries `[dependabot skip]`, so Dependabot goes
+              # on rebasing a PR of its own that this commit lands on. The
+              # commit's author and committer are both the identity
+              # `Configure git identity` set. This pass's and the REST-merge
+              # pass's `by_job` filters recognise a commit as the job's own
+              # by that identity, so it never changes here without them.
+              #
               # Guard the add, commit, and push (like the rebase loop's git
               # ops): the per-PR loop runs under `set -e`, so an unguarded
               # failure would abort the whole sweep and silently skip every
@@ -781,8 +1750,9 @@ jobs:
               elif ! git add -- "${REGEN_FILES[@]}"; then
                 echo "PR #$PR_NUMBER: staging the regenerated lockfile(s) failed; skipping"
               elif git commit -m "Regenerate $REGEN_PMS $REGEN_NOUN to match manifest (auto)" \
-                -m "$INSTALL_GATE_WORKFLOW $INSTALL_GATE_CHECK check was failing on a lockfile desynced from its manifest. Regenerated with $REGEN_CMDS. The re-run of the gate on this push is the verification."; then
-                if git push --force-with-lease="$HEAD_REF:$EXPECTED_SHA" origin "HEAD:refs/heads/$HEAD_REF"; then
+                -m "$INSTALL_GATE_WORKFLOW $INSTALL_GATE_CHECK check was failing on a lockfile desynced from its manifest. Regenerated with $REGEN_CMDS. The re-run of the gate on this push is the verification." \
+                -m "[dependabot skip]"; then
+                if remote_git push --force-with-lease="$HEAD_REF:$EXPECTED_SHA" origin "HEAD:refs/heads/$HEAD_REF"; then
                   echo "PR #$PR_NUMBER: regenerated lockfile(s) committed and force-pushed"
                 else
                   echo "PR #$PR_NUMBER: push rejected (lease lost or auth); skipping"
@@ -792,21 +1762,36 @@ jobs:
               fi
             elif [ "$REGEN_RC" -eq 3 ]; then
               echo "PR #$PR_NUMBER: no lockfile desync to fix; leaving alone"
+              NOT_REGENERABLE="${NOT_REGENERABLE:+$NOT_REGENERABLE }$PR_NUMBER@$EXPECTED_SHA"
             elif [ "$REGEN_RC" -eq 1 ]; then
-              echo "PR #$PR_NUMBER: a lockfile is unfixable by regeneration (the regen output above names each one and why); leaving for a human"
+              echo "PR #$PR_NUMBER: a lockfile is unfixable by regeneration (the regen output above names each one and why); committing nothing"
+              NOT_REGENERABLE="${NOT_REGENERABLE:+$NOT_REGENERABLE }$PR_NUMBER@$EXPECTED_SHA"
+            elif [ "$REGEN_RC" -eq 5 ]; then
+              echo "PR #$PR_NUMBER: dasel or a pinned pnpm could not be installed, the registry or the network gave no answer, or a regenerated lockfile could not be written into the checkout (the regen output above says which); committing nothing and leaving the PR to a later run"
+            elif [ "$REGEN_RC" -eq 4 ]; then
+              # actions/checkout's post-job cleanup runs git only where the
+              # checkout's .git/config exists, so with .git deleted no git
+              # command runs in the checkout for the rest of the job.
+              echo "::error::PR #$PR_NUMBER: the regen could not be contained (the output above says why); deleting the checkout's .git, running no further git command and failing the job."
+              if ! rm -rf -- "$PWD/.git"; then
+                echo "::error::Could not delete $PWD/.git."
+              fi
+              exit 1
             else
-              echo "PR #$PR_NUMBER: the lockfile-regen script failed with exit $REGEN_RC; leaving for a human"
+              echo "PR #$PR_NUMBER: the lockfile-regen script failed with exit $REGEN_RC; committing nothing and leaving the PR to a later run"
             fi
 
             # Discard whatever the regen left in the index and tree: on
-            # exit 1 it may already have rewritten one lockfile before
-            # another proved unfixable, and a failed commit leaves its
-            # staging behind. Either can make the next candidate's
+            # exit 1 or 5 it may have rewritten one lockfile though
+            # another is unfixable or unchecked, and a failed commit leaves
+            # its staging behind. Either can make the next candidate's
             # `git checkout -B` fail under `set -e` and end the sweep.
             git reset --hard
             git checkout --detach
             git branch -D "auto-regen-$PR_NUMBER" || true
+            remove_pr_copies
           done
+          echo "not_regenerable=$NOT_REGENERABLE" >> "$GITHUB_OUTPUT"
 
       # ---------------------------------------------------------------
       # Dependabot REST-merge pass. Moved here from
@@ -825,9 +1810,17 @@ jobs:
       # comment on one PR merge a repo-wide set of others would be a
       # surprising widening of what that command does.
       #
-      # What it does: for a PR whose authoritative author is Dependabot
-      # AND whose required status checks are ALL green, it merges via
-      # the REST merge endpoint directly. If the App is a `pull_request`
+      # It also closes a red or conflicting Dependabot PR built from a
+      # group, and one whose changes the base already has: the header's
+      # "Dependabot PRs" says when, and why. It is the pass after the
+      # lockfile regen for that reason too: a red PR is closed only once
+      # its lockfile is known not to be the reason.
+      #
+      # What merging takes: for a PR Dependabot created, whose commits pass
+      # the author gate (security boundary b below), whose required
+      # status checks are ALL green, AND whose head is current with the
+      # base, it merges via the REST merge endpoint directly. If the App
+      # is a `pull_request`
       # bypass actor in the repo's branch-protection ruleset, a direct
       # REST merge ENGAGES the bypass and waives the review/code-owner
       # requirement -- so a green Dependabot PR merges unattended,
@@ -840,12 +1833,15 @@ jobs:
       #
       # It drains the queue rather than stalling on behind-base
       # Dependabot PRs:
-      #   - Trigger gates on the rollup. A workflow_run firing while
-      #     other required workflows are still in flight sees a
-      #     non-SUCCESS statusCheckRollup and no-ops; the firing after
-      #     the last one completes sees SUCCESS and proceeds. The rollup
+      #   - Merging and rebasing gate on the rollup. A workflow_run
+      #     firing while other required workflows are still in flight
+      #     sees a statusCheckRollup other than SUCCESS and neither
+      #     merges nor rebases the PR; the firing after the last one
+      #     completes green sees SUCCESS and proceeds. A SUCCESS rollup
       #     IS the "all complete" moment -- no per-suite race, no delay
-      #     heuristic.
+      #     heuristic. Closing a red PR does not wait for that moment:
+      #     of the checks on the head, it waits for the install gate's
+      #     alone.
       #   - Behind-base is throughput, not a stall. The rebase sweep
       #     above deliberately EXCLUDES Dependabot-authored PRs, so
       #     nothing else brings a green-but-behind Dependabot PR
@@ -859,8 +1855,10 @@ jobs:
       #     rebased head's checks must actually re-run and go green
       #     before it is merged. The force-push (on the App token)
       #     re-triggers those checks, and the next sweep evaluates the
-      #     rebased head on its own merits. A conflicting rebase is
-      #     aborted and the PR left for a human.
+      #     rebased head on its own merits. A rebase that leaves the head
+      #     equal to the base deletes the PR's branch and closes the PR,
+      #     per the header's rule on such a rebase. A conflicting rebase
+      #     is aborted, and the PR closed when it was built from a group.
       #
       # SECURITY BOUNDARY: a bypass-actor REST merge waives ALL branch-
       # protection rules, not just review -- the ruleset cannot
@@ -889,12 +1887,13 @@ jobs:
       #           merge-base --is-ancestor origin/main
       #           <HEAD_OID>`, per the rebase-and-stop behaviour
       #           described above.
-      #   (b) the author gate uses the AUTHORITATIVE Dependabot
-      #       identity, not a spoofable field. We verify
-      #       `author.login == "dependabot"` AND the HEAD commit author
-      #       login is `dependabot[bot]` (the same authoritative signal
-      #       the rebase sweep above uses), so a human who merely titles
-      #       a PR "dependabot" cannot trip the gate.
+      #   (b) the author gate requires `author.login == "dependabot"`,
+      #       which GitHub sets, so a human who merely titles a PR
+      #       "dependabot" cannot trip it, AND that no person has taken
+      #       the PR over: every commit the base lacks is Dependabot's or
+      #       the job's own, as the header defines each. Every other PR is
+      #       left to review, one whose top commit the job authored and
+      #       someone else committed included.
       #
       # NOTE on the bypass actor: this pass only achieves an unattended
       # merge of a code-owner-protected PR if the App "thevoskamps-pr-automations" is
@@ -915,11 +1914,65 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
           BASE_BRANCH: main
+          INSTALL_GATE_WORKFLOW: dependency-install-gate
+          INSTALL_GATE_CHECK: install-gate-required
+          # Each `<number>@<commit>` the lockfile-regen pass examined in
+          # this run and found no stale lockfile on, or at least one it
+          # cannot regenerate; empty where that pass was skipped.
+          NOT_REGENERABLE: ${{ steps.lockfile-regen.outputs.not_regenerable }}
         run: |
           set -euo pipefail
 
           OWNER="${REPO%/*}"
           NAME="${REPO#*/}"
+
+          # Every git command here ignores hooks and the user, XDG and
+          # system git config, so none a PR head's pnpmfile wrote in the
+          # lockfile regen before this step would apply to it, were the user
+          # the regen runs it as able to write them.
+          git() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 command git -c core.hooksPath=/dev/null "$@"; }
+          # The App token reaches only `gh` and, through remote_git, the
+          # git commands that reach origin, each in that command's own
+          # environment; no other command here has it. Its credential
+          # helper answers only for the github.com host, so a git config
+          # that redirects origin elsewhere is never handed the token.
+          export -n GH_TOKEN
+          gh() { GH_TOKEN="$GH_TOKEN" command gh "$@"; }
+          remote_git() {
+            APP_TOKEN="$GH_TOKEN" git -c credential.helper= \
+              -c 'credential.helper=!f() { [ "$1" = get ] || return 0; host=; while IFS== read -r key value; do [ "$key" != host ] || host="$value"; done; [ "$host" = github.com ] || return 0; printf "username=x-access-token\npassword=%s\n" "$APP_TOKEN"; }; f' \
+              "$@"
+          }
+
+          # close_pr <number> <head ref> <commit> <why> <comment>: delete the
+          # PR's branch, post <comment> on the PR and close it, with <why> in
+          # the log. The deletion holds a lease on <commit>, the one judged:
+          # where the branch no longer holds it, or the deletion fails
+          # otherwise, one line says so and nothing else is done. Always
+          # succeeds, so one PR failing to close never ends the sweep.
+          close_pr() {
+            local number="$1" head_ref="$2" sha="$3" why="$4" comment="$5" current
+            if remote_git push --force-with-lease="$head_ref:$sha" origin ":refs/heads/$head_ref"; then
+              echo "PR #$number: $why; deleted $head_ref"
+              if ! gh pr comment "$number" --repo "$REPO" --body "$comment"; then
+                echo "::warning::PR #$number: could not comment that its branch was deleted"
+              fi
+              # GitHub closes a PR whose head branch is deleted, but not
+              # necessarily by now; `gh pr close` succeeds without
+              # acting on a PR that is already closed.
+              if ! gh pr close "$number" --repo "$REPO"; then
+                echo "::warning::PR #$number: could not close it after deleting its branch"
+              fi
+            elif ! current=$(remote_git ls-remote origin "refs/heads/$head_ref" | cut -f1); then
+              echo "PR #$number: could not delete $head_ref, read at $sha, nor read the commit it now holds; skipping"
+            elif [ "$current" = "$sha" ]; then
+              echo "PR #$number: deletion of $head_ref rejected, though it still holds $sha; skipping"
+            else
+              echo "PR #$number: $head_ref moved during this run, from $sha to ${current:-no commit (deleted)}; not deleting it"
+            fi
+          }
+          # The end of the comment on a PR closed as red or conflicting.
+          CLOSED_NOTE="Dependabot opens a new pull request for an update that is still needed. The \`do-not-merge\` label keeps this job from closing a pull request."
 
           # ---------------------------------------------------------------
           # 1. Resolve the set of REQUIRED status checks from the LIVE
@@ -983,12 +2036,11 @@ jobs:
 
           # ---------------------------------------------------------------
           # 2. Enumerate open, non-draft, non-do-not-merge PRs targeting the
-          #    base branch, with the authoritative author signal and the head
-          #    commit's full status-check rollup. The author gate (security
-          #    boundary b) is authoritative: a PR is Dependabot's iff
-          #    `author.login == "dependabot"` AND the HEAD commit author
-          #    login is `dependabot[bot]` (the same signal auto-rebase-prs
-          #    uses). A spoofable field (title/body) is never consulted.
+          #    base branch, with the PR's author, the head commit's full
+          #    status-check rollup, and the author and committer
+          #    of each of the PR's commits, for the author gate (security
+          #    boundary b). The PR's body tells only whether it was built
+          #    from a group, never whether it may merge.
           PRS_JSON=$(gh api graphql -f query='
             query($owner: String!, $name: String!, $base: String!) {
               repository(owner: $owner, name: $name) {
@@ -997,14 +2049,23 @@ jobs:
                     number
                     isDraft
                     author { login }
+                    body
                     headRefName
                     headRefOid
                     headRepositoryOwner { login }
                     labels(first: 50) { nodes { name } }
+                    allCommits: commits(first: 100) {
+                      totalCount
+                      nodes {
+                        commit {
+                          author { name email user { login } }
+                          committer { name email user { login } }
+                        }
+                      }
+                    }
                     commits(last: 1) {
                       nodes {
                         commit {
-                          author { user { login } }
                           statusCheckRollup {
                             state
                             contexts(first: 100) {
@@ -1014,7 +2075,10 @@ jobs:
                                   name
                                   conclusion
                                   status
-                                  checkSuite { app { databaseId } }
+                                  checkSuite {
+                                    app { databaseId }
+                                    workflowRun { workflow { name } }
+                                  }
                                 }
                                 ... on StatusContext { context state }
                               }
@@ -1028,34 +2092,80 @@ jobs:
               }
             }' -f owner="$OWNER" -f name="$NAME" -f base="$BASE_BRANCH")
 
-          # Candidate Dependabot PRs: not draft, not do-not-merge,
-          # authoritative Dependabot author, AND GitHub's aggregate verdict
-          # statusCheckRollup.state == SUCCESS. The rollup state is the
-          # accurate "every check on this head has completed and passed"
-          # signal -- the per-suite check_suite event is not (a head has
-          # several suites). Gating here means a workflow_run firing while
-          # other required workflows are still in flight sees a non-SUCCESS
-          # rollup and produces zero candidates, a clean no-op; the firing
-          # after the LAST required workflow completes sees SUCCESS and this
-          # PR becomes a candidate. The per-required-check verification
-          # below (the strict security boundary) still runs -- the rollup
-          # gate is the convergence signal, not the authorization. A PR with
-          # no checks at all has rollup state null and is correctly dropped.
+          # Candidate Dependabot PRs: not draft, not do-not-merge, past the
+          # author gate, AND GitHub's aggregate verdict
+          # statusCheckRollup.state is SUCCESS, for a PR to merge or bring
+          # current, or FAILURE or ERROR, for one to close or leave open as
+          # the loop below decides.
           #
-          # Emit "<number>\t<headOwner>\t<headOid>\t<headRefName>". headOid
+          # The author gate's `taken_over` holds for a PR with a commit that
+          # is neither `dependabots` nor `jobs`, wherever it sits among
+          # them. The committer is compared as well as the author because a
+          # rebase or amend by someone else keeps the author. This job's own
+          # rebase of the PR leaves its lockfile commit `jobs` and
+          # Dependabot's commit `dependabots`, so the PR is admitted again
+          # once the rebased head is green. A PR with more commits than the
+          # query returns is refused.
+          #
+          # A SUCCESS rollup is the accurate "every check on this head has
+          # completed and passed" signal -- the per-suite check_suite event
+          # is not (a head has several suites). Gating here means a
+          # workflow_run firing while other required workflows are still in
+          # flight sees a rollup other than SUCCESS, and neither merges nor
+          # rebases the PR; the firing after the LAST required workflow
+          # completes green sees SUCCESS and the PR becomes a candidate to
+          # merge. The per-required-check verification below (the strict
+          # security boundary) still runs -- the rollup gate is the
+          # convergence signal, not the authorization. A FAILURE or ERROR
+          # rollup is no such signal: the PR is a candidate on it whether or
+          # not other checks are still running, and the loop below waits for
+          # the install gate's alone. A PR with no checks at all has rollup
+          # state null and is correctly dropped.
+          #
+          # Emit "<number>\t<headOwner>\t<headOid>\t<headRefName>\t<rollup
+          # state>\t<install gate>\t<grouped>". headOid
           # is the exact commit whose checks we evaluated; headRefName is
-          # needed to force-push a rebase. Passing headOid (or, after a
-          # rebase, the rebased head) as the merge `sha` makes the merge
+          # needed to force-push a rebase or delete the branch. Passing
+          # headOid as the merge `sha` makes the merge
           # reject (409) if the head moved since -- closing the window
-          # between reading the checks and merging.
-          mapfile -t CANDIDATES < <(echo "$PRS_JSON" | jq -r '
+          # between reading the checks and merging. The install gate is
+          # `pending` when no run of its check is on the head or one has not
+          # completed, else `passed` when every one passed, else `failed`.
+          # Grouped is `true` for a PR built from a Dependabot group.
+          mapfile -t CANDIDATES < <(echo "$PRS_JSON" | jq -r \
+            --arg gate "$INSTALL_GATE_WORKFLOW" --arg check "$INSTALL_GATE_CHECK" \
+            --arg bot_name "macos-setup-auto-rebase[bot]" --arg bot_email "macos-setup-auto-rebase[bot]@users.noreply.github.com" '
+            def by_dependabot: (.user.login // "") == "dependabot[bot]";
+            def by_github: .name == "GitHub" and .email == "noreply@github.com";
+            def by_job: .name == $bot_name and .email == $bot_email;
+            def dependabots: (.author | by_dependabot)
+              and (.committer | by_dependabot or by_github or by_job);
+            def jobs: (.author | by_job) and (.committer | by_job);
+            def taken_over: .allCommits
+              | .totalCount != (.nodes | length)
+                or any(.nodes[].commit; (dependabots or jobs) | not);
+            def install_gate:
+              [ .contexts.nodes[]
+                | select(.__typename == "CheckRun")
+                | select(.name == $check)
+                | select((.checkSuite.workflowRun.workflow.name // "") == $gate)
+                | .conclusion ]
+              | if length == 0 or any(. == null) then "pending"
+                elif all(IN("SUCCESS", "NEUTRAL", "SKIPPED")) then "passed"
+                else "failed" end;
             .data.repository.pullRequests.nodes[]
             | select(.isDraft == false)
             | select([.labels.nodes[].name] | index("do-not-merge") | not)
             | select(.author.login == "dependabot")
-            | select((.commits.nodes[0].commit.author.user.login // "") == "dependabot[bot]")
-            | select((.commits.nodes[0].commit.statusCheckRollup.state // "") == "SUCCESS")
-            | "\(.number)\t\(.headRepositoryOwner.login)\t\(.headRefOid)\t\(.headRefName)"
+            | select(taken_over | not)
+            | .commits.nodes[0].commit.statusCheckRollup as $rollup
+            | select($rollup.state | IN("SUCCESS", "FAILURE", "ERROR"))
+            | [
+                .number, .headRepositoryOwner.login, .headRefOid, .headRefName,
+                $rollup.state, ($rollup | install_gate),
+                ((.body // "") | test("\\ABumps the \\S+ group\\b"))
+              ]
+            | map(tostring) | join("\t")
           ')
 
           if [ "${#CANDIDATES[@]}" -eq 0 ]; then
@@ -1068,6 +2178,9 @@ jobs:
             HEAD_OWNER=$(echo "$line" | cut -f2)
             HEAD_OID=$(echo "$line" | cut -f3)
             HEAD_REF=$(echo "$line" | cut -f4)
+            ROLLUP=$(echo "$line" | cut -f5)
+            INSTALL_GATE=$(echo "$line" | cut -f6)
+            GROUPED=$(echo "$line" | cut -f7)
 
             # Same-repo only; we cannot merge fork PRs with this token and
             # Dependabot PRs are same-repo anyway.
@@ -1076,16 +2189,58 @@ jobs:
               continue
             fi
 
+            # A red PR built from a Dependabot group is closed once the
+            # lockfile-regen pass is known not to repair it: the install gate
+            # passed, or it failed and that pass examined this very commit in
+            # this run and found no stale lockfile, or at least one it cannot
+            # regenerate, in which case it commits none. Until then the PR
+            # stays open for a later run, since the regen may yet turn it
+            # green. A red PR built outside a group is never closed here:
+            # once a regen is known not to repair it, it is left for a
+            # person.
+            if [ "$ROLLUP" != SUCCESS ]; then
+              if [ "$INSTALL_GATE" = failed ]; then
+                case " $NOT_REGENERABLE " in
+                  *" $PR_NUMBER@$HEAD_OID "*) ;;
+                  *)
+                    echo "PR #$PR_NUMBER: red, with $INSTALL_GATE_CHECK failed and no answer from this run on whether a lockfile regen repairs $HEAD_OID; leaving for a later run."
+                    continue
+                    ;;
+                esac
+              elif [ "$INSTALL_GATE" != passed ]; then
+                echo "PR #$PR_NUMBER: red, but $INSTALL_GATE_CHECK has not completed on $HEAD_OID; leaving for a later run."
+                continue
+              fi
+              if [ "$GROUPED" != true ]; then
+                echo "PR #$PR_NUMBER: red, and not built from a Dependabot group, so closing it would not bring the update back; leaving for a person."
+                continue
+              fi
+              FAILING=$(echo "$PRS_JSON" | jq -r --argjson num "$PR_NUMBER" '
+                [ .data.repository.pullRequests.nodes[]
+                  | select(.number == $num)
+                  | .commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]
+                  | if .__typename == "CheckRun" then
+                      select(.conclusion != null and (.conclusion | IN("SUCCESS", "NEUTRAL", "SKIPPED") | not))
+                      | .name
+                    else
+                      select(.state | IN("FAILURE", "ERROR")) | .context
+                    end
+                ] | unique | map("`\(.)`") | join(", ")')
+              close_pr "$PR_NUMBER" "$HEAD_REF" "$HEAD_OID" "red, and not for a lockfile a regen repairs" \
+                "The auto-rebase-prs job closed this pull request and deleted its branch because its checks are red. Failing checks: $FAILING. $CLOSED_NOTE"
+              continue
+            fi
+
             # A fetch failure here must NOT be swallowed: the ancestry test
             # and the rebase base below would silently use a possibly-stale
             # origin/$BASE_BRANCH, so log loudly and skip just this PR (per-PR
             # idiom, so set -e does not abort the whole sweep) rather than
             # proceeding against a stale base. The next sweep retries.
-            if ! git fetch --quiet origin "$BASE_BRANCH" 2>/dev/null; then
+            if ! remote_git fetch --quiet origin "$BASE_BRANCH" 2>/dev/null; then
               echo "::warning::PR #$PR_NUMBER: could not fetch origin $BASE_BRANCH; skipping to avoid acting on a stale base. Leaving for the next sweep."
               continue
             fi
-            if ! git fetch --quiet origin "$HEAD_OID" 2>/dev/null; then
+            if ! remote_git fetch --quiet origin "$HEAD_OID" 2>/dev/null; then
               echo "PR #$PR_NUMBER: could not fetch head $HEAD_OID; leaving for the next sweep."
               continue
             fi
@@ -1146,60 +2301,83 @@ jobs:
             # ruleset with strict_required_status_checks_policy: true means a
             # required check only counts when the head is current with the
             # base; a bypass REST merge waives that too. Instead of SKIPPING
-            # a green-but-behind PR (which would stall because auto-rebase-prs
-            # excludes Dependabot PRs, so nothing ever brought them current),
+            # a green-but-behind PR (which would stall because the rebase sweep
+            # above excludes Dependabot PRs, so no other pass of a sweep brings
+            # them current),
             # bring it current HERE -- but do NOT merge it in this same pass:
             #   - already current -> fall through and merge HEAD_OID as-is;
             #     its checks were evaluated on exactly this head.
-            #   - behind, clean rebase -> force-push the rebased head and
-            #     STOP (continue to the next candidate). A clean textual
-            #     rebase does not imply the rebased head's checks would still
-            #     pass -- the check outcome depends on the PR's changes AND
-            #     main's content, so something that landed on main after the
-            #     pre-rebase checks ran can flip the rebased head red while
-            #     the rebase itself stays conflict-free (see the job-level
-            #     NOTE above). The force-push (on the App token) re-triggers
-            #     the rebased head's checks; a later workflow_run sweep sees
-            #     this PR current-with-base and merges it via the
-            #     already-current path above once those checks verify green
-            #     ON THE REBASED HEAD ITSELF. Cost: one extra check cycle;
-            #     benefit: no head is ever merged whose checks were not
-            #     evaluated on exactly that head.
-            #   - behind, conflicting rebase -> abort and leave the PR
-            #     untouched (no comment, no failure); a human resolves it.
-            #     This is the only case that orphans a Dependabot PR (a
-            #     non-Dependabot push stops Dependabot managing it), and it
-            #     would have stalled regardless.
+            #   - behind, clean rebase that leaves commits -> force-push the
+            #     rebased head and STOP (continue to the next candidate). A
+            #     clean textual rebase does not imply the rebased head's
+            #     checks would still pass -- the check outcome depends on the
+            #     PR's changes AND main's content, so something that landed on
+            #     main after the pre-rebase checks ran can flip the rebased
+            #     head red while the rebase itself stays conflict-free. The
+            #     force-push (on the App token) re-triggers the rebased head's
+            #     checks; a later workflow_run sweep sees this PR
+            #     current-with-base and merges it via the already-current path
+            #     above once those checks verify green ON THE REBASED HEAD
+            #     ITSELF. Cost: one extra check cycle; benefit: no head is ever
+            #     merged whose checks were not evaluated on exactly that head.
+            #   - behind, rebase leaves no commit -> every change in the PR is
+            #     already on the base: delete its branch under the same lease,
+            #     comment, and close the PR if GitHub has not already. If the
+            #     branch moved during the run, log it and leave the branch and
+            #     the PR to the next run.
+            #   - behind, conflicting rebase -> abort and close the PR, under
+            #     the same lease, when it was built from a group, so that
+            #     Dependabot opens a new one on the current base. One built
+            #     outside a group is left untouched for a person, with one
+            #     line in the log.
             # This still drains the cascade: one merge advances the base and
             # makes others behind, but each other PR's next completion event
             # rebases it, and the completion event after ITS re-run checks go
-            # green merges it, so the queue self-drains with no external
-            # auto-rebase needed (which would not act on Dependabot PRs
-            # anyway) -- just one extra check cycle per rebased PR.
+            # green merges it, so the queue self-drains without the rebase
+            # sweep above (which excludes Dependabot PRs) -- just one extra
+            # check cycle per rebased PR.
             if git merge-base --is-ancestor "origin/$BASE_BRANCH" "$HEAD_OID"; then
               echo "PR #$PR_NUMBER: head already current with $BASE_BRANCH."
             else
-              echo "PR #$PR_NUMBER: head behind $BASE_BRANCH; rebasing in-workflow and stopping for this PR (checks must re-run before it can merge)."
-              EXPECTED_SHA=$(git rev-parse "$HEAD_OID")
+              # Each outcome below logs its own line naming the PR.
               # Detach onto the PR head so we rebase without claiming the
-              # branch ref locally (same pattern as auto-rebase-prs.yml).
+              # branch ref locally (same pattern as the rebase sweep).
               git checkout -B "auto-merge-rebase-$PR_NUMBER" --no-track "$HEAD_OID"
               if git rebase "origin/$BASE_BRANCH"; then
                 REBASED_OID=$(git rev-parse HEAD)
-                # --force-with-lease rejects the push if a concurrent author
-                # push moved the branch since we read HEAD_OID, instead of
-                # clobbering it. The push is as the App, so downstream checks
-                # re-run on the rebased head -- this re-run is now load-
-                # bearing: it is the ONLY thing that will let this PR merge,
-                # via a future sweep once it verifies green.
-                if git push --force-with-lease="$HEAD_REF:$EXPECTED_SHA" origin "HEAD:refs/heads/$HEAD_REF"; then
+                # --force-with-lease rejects either push below, the deletion
+                # or the rebased head, if a concurrent author push moved the
+                # branch since we read HEAD_OID, instead of clobbering it.
+                if [ "$REBASED_OID" = "$(git rev-parse "origin/$BASE_BRANCH")" ]; then
+                  # The rebase left no commit of the PR's. Force-pushing the
+                  # base's tip would make GitHub close the PR without a word
+                  # and leave its branch behind as a copy of the base. The
+                  # update is on the base, so closing the PR loses none, and
+                  # one built outside a group is closed too.
+                  close_pr "$PR_NUMBER" "$HEAD_REF" "$HEAD_OID" "its changes are already on $BASE_BRANCH" \
+                    "The changes in this pull request are already on \`$BASE_BRANCH\`, so this run deleted its branch and closed it."
+                # The push of a rebased head is as the App, so downstream
+                # checks re-run on that head -- this re-run is load-bearing:
+                # it is the ONLY thing that will let this PR merge, via a
+                # future sweep once it verifies green.
+                elif remote_git push --force-with-lease="$HEAD_REF:$HEAD_OID" origin "HEAD:refs/heads/$HEAD_REF"; then
                   echo "PR #$PR_NUMBER: rebased onto $BASE_BRANCH and force-pushed ($REBASED_OID); not merging -- leaving for a future sweep once its checks re-run and verify green."
                 else
                   echo "PR #$PR_NUMBER: rebase push rejected (lease lost or auth); leaving for the next sweep."
                 fi
               else
-                echo "PR #$PR_NUMBER: rebase produced conflicts; aborting and leaving for a human."
+                # A rebase can also fail with no path in conflict, which
+                # says nothing about the PR.
+                CONFLICTS=$(git ls-files --unmerged) || CONFLICTS=""
                 git rebase --abort || true
+                if [ -z "$CONFLICTS" ]; then
+                  echo "PR #$PR_NUMBER: rebase failed without a conflict; leaving for the next sweep."
+                elif [ "$GROUPED" = true ]; then
+                  close_pr "$PR_NUMBER" "$HEAD_REF" "$HEAD_OID" "its rebase onto $BASE_BRANCH conflicts" \
+                    "The auto-rebase-prs job closed this pull request and deleted its branch because it conflicts with \`$BASE_BRANCH\`. $CLOSED_NOTE"
+                else
+                  echo "PR #$PR_NUMBER: its rebase onto $BASE_BRANCH conflicts, and it was not built from a Dependabot group, so closing it would not bring the update back; leaving for a person."
+                fi
               fi
               git checkout --detach
               git branch -D "auto-merge-rebase-$PR_NUMBER" || true
@@ -1217,7 +2395,8 @@ jobs:
             # path. The commit subject follows the same
             # "Merge PR: <title> (#<num>)" convention as
             # auto-enable-automerge.yml's native path. Title/body
-            # come from REST (not fetched in the GraphQL enumeration above)
+            # come from this REST read (the GraphQL enumeration above
+            # fetches no title, and its body only tells a group-built PR)
             # and only shape the merge-commit message. Fail-safe: a transient
             # error on this single read skips just this PR rather than
             # aborting the whole sweep under set -e.

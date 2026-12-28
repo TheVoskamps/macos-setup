@@ -39,18 +39,18 @@
 # dependency-install-gate keeps a separate `detect` step because its
 # `node` / `pip` outputs arm LATER steps (`Set up Node`, `Set up Python`,
 # CodeArtifact auth) through step-level `if:` conditions, and an `if:`
-# can only read another STEP's outputs. This gate has no such
-# conditional steps — `Set up Python` below is unconditional — so its
-# `--present` call has nothing to hand across a step boundary and stays
-# inline at the head of the check step. Do not "harmonize" the two into
-# a detect step here; that would add a step boundary for no consumer.
+# can only read another STEP's outputs. No step of this gate depends on
+# which ecosystems are present — it needs Python, and so the toolchain
+# read, for every one — so its `--present` call has nothing to hand
+# across a step boundary and stays inline at the head of the check step.
+# Do not "harmonize" the two into a detect step here; that would add a
+# step boundary for no consumer.
 #
-# Every invariant of the previous three-job shape survives: still
-# runtime-armed per PR, still fails open when no manifest is present,
-# still no phantom check (the job always runs and always concludes, so
-# a required check is never left pending — the phantom-check hang this
-# shape's `if: always()` aggregator originally fixed cannot return),
-# still nothing re-installed when a repo's first `go.mod` lands.
+# The gate is runtime-armed per PR. It fails open when no manifest is
+# present, except when a step before the check step fails, which fails
+# the job whatever is present. It leaves no phantom check: the job always
+# runs and always concludes, so the required check is never left pending.
+# Nothing is re-installed when a repo's first `go.mod` lands.
 #
 # PER-ECOSYSTEM VISIBILITY — the trade-off this collapse makes, and how
 # it is paid for. The three-job shape gave each ecosystem its own check
@@ -105,9 +105,9 @@
 # separate, standalone violation, save for the roots a repo lists under
 # `allowed-nested-pnpm-roots`. See the script header for the full list.
 #
-# Pin-check ONLY -- there is NO install / build step. The discovery +
-# run-all-then-fail + classifier logic lives in the sibling script
-# .github/scripts/dependency-pinned-gate.sh.
+# Pin-check ONLY -- none of the repo's dependencies is installed and
+# nothing is built. The discovery + run-all-then-fail + classifier logic
+# lives in the sibling script .github/scripts/dependency-pinned-gate.sh.
 #
 # Hardening invariants (mirror the dependency-install-gate):
 #   - Every action is SHA-pinned (a floating @v4/@v5 tag is a supply-
@@ -155,15 +155,39 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
+      # toolchain-versions.sh reads version files with dasel, which the
+      # runner image does not ship.
+      - name: Install dasel
+        run: bash .github/scripts/install-dasel.sh
+
+      # The versions the PR head pins: each key toolchain-versions.sh prints
+      # becomes a step output. This gate needs Python alone, so it uses only
+      # Python's.
+      - name: Read the toolchain versions
+        id: toolchain
+        run: bash .github/scripts/toolchain-versions.sh >> "$GITHUB_OUTPUT"
+
+      # A pin the script rejects is a failure, not a missing pin: the job
+      # fails here, before Python is set up or the pin check runs. A
+      # rejected Node or pnpm pin fails nothing.
+      - name: Fail on a rejected version pin
+        if: ${{ steps.toolchain.outputs.python_rejected == 'true' }}
+        run: |
+          echo "::error::toolchain-versions.sh rejected the Python version pin; its warning names the file"
+          exit 1
+
       # The gate script parses manifests with python3 (stdlib json +
       # tomllib), so a 3.11+ interpreter is needed for every ecosystem,
-      # not just pip. Unconditional and cheap (setup-python is cached on
-      # the runner image); the detect call below deliberately runs after
-      # it for the same reason.
+      # not just pip; the detect call below deliberately runs after it for
+      # the same reason. The version is the one the PR head pins, which
+      # toolchain-versions.sh accepts only at 3.11 or later. The 3.11 is
+      # reached only where no file specifies Python: a rejected pin has
+      # already failed the job. A version that cannot be set up fails the
+      # job here.
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: ${{ steps.toolchain.outputs.python || '3.11' }}
 
       - name: Exact-version pin check over every present ecosystem
         run: |

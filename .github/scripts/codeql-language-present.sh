@@ -93,11 +93,13 @@ ALL_LANGUAGES="javascript-typescript python go java-kotlin csharp c-cpp ruby rus
 # ls_present <glob>...  -> exit 0 if any tracked, non-vendored file
 # matches at least one glob; exit 1 otherwise. Never prints. A file the
 # repo's `codeql-paths-ignore` leaves out of analysis does not count, so a
-# language found only among such files is absent.
+# language found only among such files is absent. Paths are
+# NUL-terminated (`-z`), so git never quotes one and the grep's `^`
+# anchors at the path's first character.
 ls_present() {
   local hit
   # codeql-paths-ignore renders here: leave out the files it matches.
-  hit="$(git ls-files "$@" 2>/dev/null | grep -vE "$EXCLUDE_RE" | head -n 1)"
+  hit="$(git ls-files -z "$@" 2>/dev/null | grep -zvE "$EXCLUDE_RE" | tr '\0' '\n' | head -n 1)"
   [ -n "$hit" ]
 }
 

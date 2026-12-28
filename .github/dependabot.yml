@@ -366,6 +366,9 @@ updates:
         update-types:
           - "minor"
           - "patch"
+      github-actions-major:
+        update-types:
+          - "major"
       github-actions-security:
         applies-to: security-updates
         patterns:

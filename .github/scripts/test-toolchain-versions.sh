@@ -49,7 +49,7 @@ GH=false
 SOURCE_CHECK="$TMP/source-check.sh"
 cat > "$SOURCE_CHECK" <<'SH'
 . "$1"
-for k in node node_source node_rejected pnpm pnpm_rejected; do
+for k in node node_source node_rejected pnpm pnpm_sha512 pnpm_rejected python python_source python_rejected; do
   eval "set_=\${$k+x} val_=\${$k-}"
   if [ -n "$set_" ]; then printf "%s=%s\n" "$k" "$val_"; fi
 done
@@ -72,6 +72,11 @@ put() {
 # mise_node <path> <value> -- a mise config whose [tools] node is <value>.
 mise_node() {
   put "$1" '[tools]' "node = \"$2\""
+}
+
+# mise_python <path> <value> -- a mise config whose [tools] python is <value>.
+mise_python() {
+  put "$1" '[tools]' "python = \"$2\""
 }
 
 # report_fail <name> <reason> -- counts a failure and prints the reason,
@@ -449,8 +454,8 @@ reject_mise 'mise [tools] node date value' '[tools]' 'node = 2024-01-01'
 
 # unreadable_mise <name> <line>... -- writes the lines, which dasel cannot
 # parse as TOML, to mise.toml beside a valid .tool-versions and asserts that
-# Node is rejected with one warning saying mise.toml could not be read as
-# TOML, and that the .tool-versions is not read.
+# Node and Python are rejected with one warning saying mise.toml could not
+# be read as TOML, and that the .tool-versions is not read.
 i=0
 unreadable_mise() {
   local name="$1"
@@ -458,15 +463,15 @@ unreadable_mise() {
   i=$((i + 1))
   fixture "unreadable-mise-$i"
   put mise.toml "$@"
-  put .tool-versions 'node 22'
-  expect "$name" 1 "mise.toml: the file could not be read as TOML" node_rejected=true
+  put .tool-versions 'node 22' 'python 3.13'
+  expect "$name" 1 "mise.toml: the file could not be read as TOML" node_rejected=true python_rejected=true
 }
 unreadable_mise 'mise file that does not parse as TOML' '[tools' 'node = "22"'
 unreadable_mise 'mise [tools] node key and a [tools.node] table' '[tools]' 'node = "22"' '[tools.node]' 'version = "22"'
 
 fixture unreadable-mise-quotes-nothing
 put mise.toml '[tools]' 'node = "22" secret-content'
-expect "a mise parse failure quotes nothing the file holds" 1 "!secret-content" node_rejected=true
+expect "a mise parse failure quotes nothing the file holds" 1 "!secret-content" node_rejected=true python_rejected=true
 
 fixture mise-bracket-line-in-array
 put mise.toml '[tools]' '"aqua:x" = [' '  ["a"],' ']' 'node = "22"'
@@ -507,7 +512,8 @@ if [ -z "$UTF8_LOCALE" ]; then
 else
   fixture invalid-utf8-mise-comment
   put mise.toml '[tools]' "node = \"22\" # "$'\xff'" secret-content"
-  LC_ALL="$UTF8_LOCALE" expect "invalid UTF-8 in a mise.toml comment is not TOML" 1 "!secret-content" node_rejected=true
+  LC_ALL="$UTF8_LOCALE" expect "invalid UTF-8 in a mise.toml comment is not TOML" 1 "!secret-content" \
+    node_rejected=true python_rejected=true
 
   fixture invalid-utf8-tool-versions-comment
   put .tool-versions "node 22 # "$'\xff'" secret-content"
@@ -515,7 +521,8 @@ else
 
   fixture invalid-utf8-mise-value
   put mise.toml '[tools]' "node = \""$'\xff'" secret-content\""
-  LC_ALL="$UTF8_LOCALE" expect "invalid UTF-8 in a mise.toml value quotes nothing" 1 "!secret-content" node_rejected=true
+  LC_ALL="$UTF8_LOCALE" expect "invalid UTF-8 in a mise.toml value quotes nothing" 1 "!secret-content" \
+    node_rejected=true python_rejected=true
 fi
 
 # =====================================================================
@@ -584,12 +591,12 @@ expect "package.json starting with a byte-order mark that is not JSON" 1 \
 # =====================================================================
 # a UTF-8 byte-order mark is read as if it were absent
 # =====================================================================
-# The cases run under a stand-in dasel that fails on input starting with
-# the mark and otherwise runs the dasel on PATH; `dasel version` it passes
-# straight through. The pinned dasel 3.12.1 accepts a leading mark, so run
-# on it directly no case here would show whether the script removes the
-# mark. Under the stand-in, each case passes only when the script removes
-# it.
+# The package.json and mise cases run under a stand-in dasel that fails on
+# input starting with the mark and otherwise runs the dasel on PATH;
+# `dasel version` it passes straight through. The pinned dasel 3.12.1
+# accepts a leading mark, so run on it directly none of these cases would
+# show whether the script removes the mark. Under the stand-in, each
+# passes only when the script removes it.
 REAL_DASEL=$(command -v dasel)
 mkdir -p "$TMP/dasel-rejects-bom"
 printf '%s\n' '#!/bin/sh' \
@@ -614,6 +621,37 @@ expect ".mise.toml starting with a byte-order mark" 0 "" node=22 node_source=.mi
 
 TV_PATH=
 
+# The script reads .tool-versions itself, so no case of it needs the
+# stand-in.
+fixture bom-tool-versions-python
+printf '\357\273\277%s\n' 'python 3.13' > "$F/.tool-versions"
+expect "a .tool-versions python line after a byte-order mark" 0 "" python=3.13 python_source=.tool-versions
+
+fixture bom-tool-versions-node
+printf '\357\273\277%s\n%s\n' 'node 22' 'python 3.13' > "$F/.tool-versions"
+expect "a .tool-versions node line after a byte-order mark, then a python line" 0 "" \
+  node=22 node_source=.tool-versions python=3.13 python_source=.tool-versions
+
+fixture bom-tool-versions-rejected
+printf '\357\273\277%s\n' 'python latest' > "$F/.tool-versions"
+expect "a rejected .tool-versions python line after a byte-order mark" 1 ".tool-versions: Python" python_rejected=true
+
+# Bytes a NUL precedes or splits are not a mark at the start of the file, so
+# they stay part of the line's first word. bash 5 drops a NUL that `read`
+# meets inside a line, which leaves the line starting with the mark.
+fixture nul-before-bom-tool-versions
+printf '\0\357\273\277%s\n' 'python 3.13' > "$F/.tool-versions"
+expect "a .tool-versions python line after a NUL and a byte-order mark" 0 ""
+
+i=0
+for bytes in '\357\0\273\277' '\357\273\0\277'; do
+  i=$((i + 1))
+  fixture "nul-in-bom-tool-versions-$i"
+  { printf '%b' "$bytes" && printf '%s\n' 'node 22' 'python 3.13'; } > "$F/.tool-versions"
+  expect "a .tool-versions node line after a byte-order mark a NUL splits, $i" 0 "" \
+    python=3.13 python_source=.tool-versions
+done
+
 # =====================================================================
 # pnpm
 # =====================================================================
@@ -626,8 +664,52 @@ put package.json '{"packageManager": "pnpm@10.0.0-rc.1"}'
 expect "pnpm pinned to a prerelease" 0 "" pnpm=10.0.0-rc.1
 
 fixture pnpm-suffix
-put package.json '{"packageManager": "pnpm@9.15.0+sha512.0123abcd"}'
-expect "pnpm pinned with a suffix" 0 "" pnpm=9.15.0
+put package.json '{"packageManager": "pnpm@9.15.0+sha224.0123abcd"}'
+expect "pnpm pinned with a suffix that is not sha512" 0 "" pnpm=9.15.0
+
+# =====================================================================
+# pnpm_sha512
+# =====================================================================
+SHA512_HEX=$(printf '%0128d' 0 | tr 0 a)
+SHA512_HEX_UPPER=$(printf '%s' "$SHA512_HEX" | tr a-f A-F)
+
+fixture pnpm-sha512-package-manager
+put package.json "{\"packageManager\": \"pnpm@9.15.0+sha512.$SHA512_HEX\"}"
+expect "pnpm_sha512 from a hash-carrying packageManager" 0 "" pnpm=9.15.0 "pnpm_sha512=$SHA512_HEX"
+
+fixture pnpm-sha512-devengines
+put package.json "{\"devEngines\": {\"packageManager\": {\"name\": \"pnpm\", \"version\": \"10.1.0+sha512.$SHA512_HEX\"}}, \"packageManager\": \"pnpm@9.15.0\"}"
+expect "pnpm_sha512 from a hash-carrying devEngines.packageManager" 0 "" pnpm=10.1.0 "pnpm_sha512=$SHA512_HEX"
+
+fixture pnpm-sha512-not-chosen
+put package.json "{\"devEngines\": {\"packageManager\": {\"name\": \"pnpm\", \"version\": \"10.1.0\"}}, \"packageManager\": \"pnpm@9.15.0+sha512.$SHA512_HEX\"}"
+expect "pnpm_sha512 is absent where only the pin not chosen carries a hash" 0 "" pnpm=10.1.0
+
+fixture pnpm-sha512-uppercase
+put package.json "{\"packageManager\": \"pnpm@9.15.0+sha512.$SHA512_HEX_UPPER\"}"
+expect "pnpm_sha512 is printed in lowercase" 0 "" pnpm=9.15.0 "pnpm_sha512=$SHA512_HEX"
+
+fixture pnpm-sha512-unhashed
+put package.json '{"packageManager": "pnpm@9.15.0"}'
+expect "pnpm_sha512 is absent for an unhashed pin" 0 "" pnpm=9.15.0
+
+fixture pnpm-sha512-no-pin
+put package.json '{"packageManager": "npm@10.9.0+sha512.0123abcd"}'
+expect "pnpm_sha512 is absent with no pnpm pin" 0 ""
+
+i=0
+for suffix in 'sha512.' 'sha512.xyz' "sha512.$SHA512_HEX;touch x" "sha224.ab+sha512.$SHA512_HEX"; do
+  i=$((i + 1))
+  fixture "pnpm-sha512-rejected-$i"
+  put package.json "{\"packageManager\": \"pnpm@9.15.0+$suffix\"}"
+  expect "a sha512 suffix that is not +sha512.<hex> is rejected: +${suffix:0:20}" 1 "package.json packageManager" \
+    pnpm_rejected=true
+done
+
+fixture pnpm-sha512-rejected-devengines
+put package.json '{"devEngines": {"packageManager": {"name": "pnpm", "version": "10.1.0+sha512.xyz"}}}'
+expect "a devEngines.packageManager sha512 suffix that is not hex is rejected" 1 "devEngines.packageManager" \
+  pnpm_rejected=true
 
 fixture node-and-pnpm
 put package.json '{"devEngines": {"runtime": {"name": "node", "version": "22.11.0"}}, "packageManager": "pnpm@9.15.0"}'
@@ -681,6 +763,142 @@ expect "Node and pnpm both rejected" 2 "" node_rejected=true pnpm_rejected=true
 fixture pnpm-unpinned
 put package.json '{"packageManager": "npm@10.9.0"}'
 expect "no pnpm pin" 0 ""
+
+# =====================================================================
+# Python accepted from each file, and the file order
+# =====================================================================
+fixture python-dot-mise
+mise_python .mise.toml v3.12.4
+mise_python mise.toml 3.13
+expect "Python in .mise.toml, before mise.toml" 0 "" python=3.12.4 python_source=.mise.toml
+
+fixture python-mise
+mise_python mise.toml 3.13
+put .tool-versions 'python 3.12'
+expect "Python in mise.toml, before .tool-versions" 0 "" python=3.13 python_source=mise.toml
+
+fixture python-mise-core
+put mise.toml '[tools]' '"core:python" = "3.13"'
+expect "mise [tools] core:python key" 0 "" python=3.13 python_source=mise.toml
+
+fixture python-tool-versions
+put .tool-versions 'nodejs-python 1' 'python 3.12.1 # pinned'
+expect "Python in .tool-versions" 0 "" python=3.12.1 python_source=.tool-versions
+
+fixture python-mise-without-python
+put .mise.toml '[tools]' 'node = "22"' '"pipx:python" = "2"' '[env]' 'python = "2"'
+put .tool-versions 'python 3.12' 'node 20'
+expect "a mise file naming no Python does not stop its search" 0 "" \
+  node=22 node_source=.mise.toml python=3.12 python_source=.tool-versions
+
+fixture python-after-pnpm
+put mise.toml '[tools]' 'node = "22"' 'python = "3.13"'
+put package.json '{"packageManager": "pnpm@9.15.0"}'
+expect "Node, pnpm and Python together, in output order" 0 "" \
+  node=22 node_source=mise.toml pnpm=9.15.0 python=3.13 python_source=mise.toml
+
+i=0
+for version in 3 3.11 3.11.0 3.100 4 4.0 20.1; do
+  i=$((i + 1))
+  fixture "python-accepted-$i"
+  put .tool-versions "python $version"
+  expect "Python accepted: $version" 0 "" "python=$version" python_source=.tool-versions
+done
+
+# =====================================================================
+# no Python pin
+# =====================================================================
+fixture python-package-json
+put package.json '{"devEngines": {"runtime": {"name": "python", "version": "3.12"}}, "engines": {"python": "3.12"}}'
+expect "package.json is no source of Python" 0 ""
+
+fixture python-lookalikes
+put mise.toml '[tools]' 'python3 = "3.13"'
+put .tool-versions 'python3 3.13' '# python 3.13'
+expect "a python3 key, a python3 line and a commented python line are no Python pin" 0 ""
+
+# =====================================================================
+# rejected Python pins; no later file is read
+# =====================================================================
+# Each version is read from mise.toml, beside a valid .tool-versions, and
+# from .tool-versions.
+i=0
+for version in '>=3.12' '^3.12' latest 3.x system ref:v3.12.0 3.13.0rc1 3.012 \
+  0 2 3.0 3.1 3.9.18 3.10 3.10.14 2.7.18; do
+  i=$((i + 1))
+  fixture "python-rejected-mise-$i"
+  mise_python mise.toml "$version"
+  put .tool-versions 'python 3.13'
+  expect "Python rejected in mise.toml: $version" 1 "mise.toml: Python is not pinned in an accepted form; accepted: " \
+    python_rejected=true
+  fixture "python-rejected-tool-versions-$i"
+  put .tool-versions "python $version"
+  expect "Python rejected in .tool-versions: $version" 1 \
+    ".tool-versions: Python is not pinned in an accepted form; accepted: " python_rejected=true
+done
+
+fixture python-rejected-dot-mise
+mise_python .mise.toml 3.10
+mise_python mise.toml 3.13
+expect "Python rejected in .mise.toml, mise.toml not read" 1 ".mise.toml" python_rejected=true
+
+# reject_mise_python <name> <line>... -- reject_mise, for Python.
+i=0
+reject_mise_python() {
+  local name="$1"
+  shift
+  i=$((i + 1))
+  fixture "reject-mise-python-form-$i"
+  put mise.toml "$@"
+  put .tool-versions 'python 3.13'
+  expect "$name" 1 "mise.toml" python_rejected=true
+}
+reject_mise_python 'mise [tools] python array' '[tools]' 'python = ["3.13", "3.12"]'
+reject_mise_python 'mise [tools] python inline table' '[tools]' 'python = { version = "3.13" }'
+reject_mise_python 'mise [tools] python unquoted' '[tools]' 'python = 3.13'
+reject_mise_python 'mise [tools] python and core:python keys' '[tools]' 'python = "3.13"' '"core:python" = "3.13"'
+
+fixture python-rejected-two-versions
+put .tool-versions 'python 3.13 3.12'
+expect ".tool-versions python line with two versions" 1 ".tool-versions" python_rejected=true
+
+fixture python-rejected-two-lines
+put .tool-versions 'python 3.13' 'python 3.12'
+expect ".tool-versions with two python lines" 1 ".tool-versions" python_rejected=true
+
+fixture python-rejected-bare
+put .tool-versions 'python'
+expect ".tool-versions python line with no version" 1 ".tool-versions" python_rejected=true
+
+fixture python-rejected-names-minimum
+mise_python mise.toml 3.10
+expect "a rejected Python warning names the minimum" 1 "3.11 or later" python_rejected=true
+
+fixture python-rejected-quotes-nothing
+mise_python mise.toml secret-content
+expect "a rejected Python warning quotes nothing the file holds" 1 "!secret-content" python_rejected=true
+
+fixture python-and-node-rejected
+put mise.toml '[tools]' 'node = "lts"' 'python = "latest"'
+expect "Node and Python both rejected, a warning each" 2 "" node_rejected=true python_rejected=true
+
+fixture python-rejected-node-accepted
+put mise.toml '[tools]' 'node = "22"' 'python = "latest"'
+expect "a rejected Python leaves Node" 1 "mise.toml: Python" node=22 node_source=mise.toml python_rejected=true
+
+# A mise file that is not TOML rejects only a tool no earlier file specified.
+fixture python-unreadable-after-python
+mise_python .mise.toml 3.13
+put mise.toml '[tools'
+expect "a mise.toml that is not TOML, after a .mise.toml Python pin" 1 "mise.toml: the file could not be read as TOML" \
+  node_rejected=true python=3.13 python_source=.mise.toml
+
+fixture python-unreadable-after-node
+mise_node .mise.toml 22
+put mise.toml '[tools'
+put .tool-versions 'python 3.13'
+expect "a mise.toml that is not TOML, after a .mise.toml Node pin" 1 "mise.toml: the file could not be read as TOML" \
+  node=22 node_source=.mise.toml python_rejected=true
 
 # =====================================================================
 # warning prefixes
@@ -765,12 +983,14 @@ fixture dasel-fails-mise
 mise_node mise.toml 20
 put .tool-versions 'node 22'
 TV_PATH="$TMP/dasel-fails"
-expect "a failing dasel on mise.toml" 1 "mise.toml: the file could not be read as TOML" node_rejected=true
+expect "a failing dasel on mise.toml" 1 "mise.toml: the file could not be read as TOML" \
+  node_rejected=true python_rejected=true
 
 fixture dasel-silent-mise
 mise_node .mise.toml 20
 TV_PATH="$TMP/dasel-silent"
-expect "a dasel printing nothing on .mise.toml" 1 ".mise.toml: the file could not be read as TOML" node_rejected=true
+expect "a dasel printing nothing on .mise.toml" 1 ".mise.toml: the file could not be read as TOML" \
+  node_rejected=true python_rejected=true
 
 fixture dasel-fails-package
 put package.json '{"devEngines": {"runtime": {"name": "node", "version": "22"}}, "packageManager": "pnpm@9.15.0"}'
