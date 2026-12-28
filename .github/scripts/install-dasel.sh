@@ -5,8 +5,14 @@
 # Installed verbatim (no placeholders) at
 # <repo-root>/.github/scripts/install-dasel.sh by the converger
 # (SCRIPTS in src/converge/files.ts), alongside its self-test,
-# test-install-dasel.sh. No rendered workflow or action calls it: a CI
-# script that needs dasel runs it first.
+# test-install-dasel.sh. A CI script that needs dasel runs it first. Of
+# the rendered workflows and actions, only dependency-install-gate.yml,
+# dependency-pinned-gate.yml and auto-rebase-prs.yml call it, each in an
+# `Install dasel` step immediately before the step that runs
+# toolchain-versions.sh; the pinned gate's runs on every run. The
+# lockfile regen in auto-rebase-prs.yml, auto-rebase-lockfile-regen.sh,
+# also runs a copy of it, taken before any PR head is checked out, the
+# first time a PR head tracks a pnpm lockfile and no dasel is on PATH.
 #
 # Installs dasel 3.12.1 from the TomWright/dasel GitHub release, verified
 # against a SHA-256 pinned below for each release asset. The version and
