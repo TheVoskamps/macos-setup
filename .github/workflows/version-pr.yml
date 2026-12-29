@@ -167,10 +167,43 @@ jobs:
       # `publish-script`, so it never publishes, and no `push-with-git-cli`,
       # under which the commit would be pushed by git, unsigned and not as the
       # App.
+      #
+      # The action starts `version-script` with its own whole environment, and
+      # `changeset version` runs code from the repo's dependencies. Versioning
+      # needs no credential, so the command starts without:
+      #   - the AWS session the CodeArtifact step exports;
+      #   - the OIDC request variables `id-token: write` sets;
+      #   - `ACTIONS_RUNTIME_TOKEN`, which the runner gives a JavaScript action
+      #     and whose value is that of `ACTIONS_ID_TOKEN_REQUEST_TOKEN`;
+      #   - the App token, which the action sets as `GITHUB_TOKEN` and its
+      #     `github-token` input leaves in `INPUT_GITHUB-TOKEN`. A changelog
+      #     plugin that calls GitHub therefore does not work here.
+      # This covers only what the command starts with. The action's own process
+      # still holds all of these and runs as the same user, so code that looks
+      # for them there may find them, and the command can read the CodeArtifact
+      # token in the package-manager configuration the CodeArtifact step wrote.
+      # `manage_package_manager_versions` is off as in the install step.
+      #
+      # The action splits the script at its spaces and runs it without a
+      # shell, so no shell syntax works in it.
       - name: Open or update the Version PR
         if: ${{ steps.changesets.outputs.pending == 'true' }}
         uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
         with:
           github-token: ${{ steps.app-token.outputs.token }}
+          version-script: >-
+            env
+            -u AWS_ACCESS_KEY_ID
+            -u AWS_SECRET_ACCESS_KEY
+            -u AWS_SESSION_TOKEN
+            -u AWS_REGION
+            -u AWS_DEFAULT_REGION
+            -u ACTIONS_ID_TOKEN_REQUEST_TOKEN
+            -u ACTIONS_ID_TOKEN_REQUEST_URL
+            -u ACTIONS_RUNTIME_TOKEN
+            -u GITHUB_TOKEN
+            -u INPUT_GITHUB-TOKEN
+            npm_config_manage_package_manager_versions=false
+            pnpm exec changeset version
           create-github-releases: false
           push-git-tags: false
