@@ -1,0 +1,176 @@
+# Template rendered by this repo's converger (src/converge/render.ts's
+# renderPrAutomationTemplate) into the target repo at
+# .github/workflows/version-pr.yml.
+#
+# Placeholders, each substituted by renderPrAutomationTemplate:
+#   main   branch whose pending changesets are versioned (e.g. main)
+#   thevoskamps-pr-automations         GitHub App slug used for automation
+#   AUTOMERGE_APP_CLIENT_ID  ORG secret holding the App Client ID
+#                        (e.g. AUTOMERGE_APP_CLIENT_ID)
+#   AUTOMERGE_APP_PRIVATE_KEY  ORG secret holding the App private key
+#                        (e.g. AUTOMERGE_APP_PRIVATE_KEY)
+#
+# Opens the Version PR, or updates the open one, when changesets are
+# pending on main: `changeset version` consumes them, bumps
+# each package they name and writes its changelog, and the result is one
+# commit on `changeset-release/main`. It publishes nothing and
+# creates no tag and no release. auto-rebase-prs.yml keeps the PR current and
+# merges it once its required checks are green.
+#
+# A repo without `.changeset/config.json` ends the run at its first check,
+# as does one with no changeset pending, such as after the Version PR merged
+# and removed the changeset files that started the run.
+#
+# What the repo must hold: a pnpm lockfile, a pnpm pin in the root
+# package.json, and `@changesets/cli` 3 among its dependencies, since the
+# action below refuses version 2.
+#
+# Auth: the commit and the PR are made as the GitHub App "thevoskamps-pr-automations",
+# never with the default GITHUB_TOKEN, whose pushes and PRs start no other
+# workflow, so the PR's required checks would never run. The commit is made
+# through the GitHub API, so GitHub signs it. auto-enable-automerge.yml's
+# header states how the two secrets are provisioned.
+name: version-pr
+on:
+  push:
+    branches: [main]
+    paths: [".changeset/**"]
+  workflow_dispatch:
+
+# Each run versions every changeset pending at its own commit, so a pending
+# run that a newer push replaces loses nothing. A running one is never
+# cancelled.
+concurrency:
+  group: version-pr
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  version-pr:
+    runs-on: ubuntu-latest
+    # `id-token: write` lets the CodeArtifact step mint an OIDC token. The
+    # grant is LATENT on a repo no IAM role's trust policy names: such a
+    # repo can mint a token, but no role accepts it.
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # The full history, because `changeset version` looks up the commit
+      # that added each changeset.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Every later step runs only where this reports `pending=true`.
+      - name: Look for pending changesets
+        id: changesets
+        run: |
+          set -euo pipefail
+          if [ ! -f .changeset/config.json ]; then
+            echo "No .changeset/config.json; nothing to version."
+            exit 0
+          fi
+          pending="$(find .changeset -maxdepth 1 -type f -name '*.md' ! -name README.md)"
+          if [ -z "${pending}" ]; then
+            echo "No changeset is pending; nothing to version."
+            exit 0
+          fi
+          printf 'Pending changesets:\n%s\n' "${pending}"
+          echo "pending=true" >> "$GITHUB_OUTPUT"
+
+      # toolchain-versions.sh reads version files with dasel, which the
+      # runner image does not ship.
+      - name: Install dasel
+        if: ${{ steps.changesets.outputs.pending == 'true' }}
+        run: bash .github/scripts/install-dasel.sh
+
+      - name: Read the toolchain versions
+        id: toolchain
+        if: ${{ steps.changesets.outputs.pending == 'true' }}
+        run: bash .github/scripts/toolchain-versions.sh >> "$GITHUB_OUTPUT"
+
+      # A pin the script rejects is a failure, not a missing pin.
+      - name: Fail on a rejected version pin
+        if: ${{ steps.toolchain.outputs.node_rejected == 'true' || steps.toolchain.outputs.pnpm_rejected == 'true' }}
+        run: |
+          echo "::error::toolchain-versions.sh rejected a version pin; its warning names the file"
+          exit 1
+
+      # Where the repo pins no Node, none is set up and the runner image's
+      # own Node runs.
+      - name: Set up Node
+        if: ${{ steps.toolchain.outputs.node != '' }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.toolchain.outputs.node }}
+          # setup-node otherwise restores an npm cache whenever package.json
+          # names npm as its packageManager, which can fail the step when it
+          # finds no lockfile.
+          package-manager-cache: false
+
+      # Installs the version the script reports. The action also reads the
+      # file `package_json_file` names, failing where it is not plain JSON or
+      # its `packageManager` names a pnpm other than `version`, and skips one
+      # that does not exist. So that input names a file under `.git/`, where
+      # no tracked file can be. Runs before the CodeArtifact step, so the
+      # action's bootstrap install resolves pnpm from the public registry
+      # rather than the repo's.
+      - name: Set up pnpm
+        if: ${{ steps.toolchain.outputs.pnpm != '' }}
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ steps.toolchain.outputs.pnpm }}
+          package_json_file: .git/no-package.json
+
+      # No-ops where `CODEARTIFACT_ROLE` is unset.
+      - name: Authenticate against CodeArtifact
+        if: ${{ steps.changesets.outputs.pending == 'true' }}
+        uses: ./.github/actions/codeartifact-auth
+        with:
+          role: ${{ vars.CODEARTIFACT_ROLE }}
+
+      # `--ignore-scripts` does not stop pnpm loading the repo's
+      # `.pnpmfile.cjs`, so the install starts without the AWS session the
+      # CodeArtifact step exports and the OIDC request variables
+      # `id-token: write` sets. It keeps the package-manager configuration
+      # the CodeArtifact step wrote. The App token is minted after it. pnpm 10
+      # ignores `devEngines.packageManager` and by default downloads and runs
+      # the version `packageManager` names, so
+      # `manage_package_manager_versions` is off to keep the pnpm set up above.
+      - name: Install the dependencies
+        if: ${{ steps.changesets.outputs.pending == 'true' }}
+        run: |
+          env \
+            -u AWS_ACCESS_KEY_ID \
+            -u AWS_SECRET_ACCESS_KEY \
+            -u AWS_SESSION_TOKEN \
+            -u AWS_REGION \
+            -u AWS_DEFAULT_REGION \
+            -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            -u ACTIONS_ID_TOKEN_REQUEST_URL \
+            npm_config_manage_package_manager_versions=false \
+            pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Mint App installation token
+        id: app-token
+        if: ${{ steps.changesets.outputs.pending == 'true' }}
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.AUTOMERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+
+      # auto-rebase-prs.yml admits this PR by its author, its head branch and
+      # its commit's author and committer. The action is given no
+      # `publish-script`, so it never publishes, and no `push-with-git-cli`,
+      # under which the commit would be pushed by git, unsigned and not as the
+      # App.
+      - name: Open or update the Version PR
+        if: ${{ steps.changesets.outputs.pending == 'true' }}
+        uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          create-github-releases: false
+          push-git-tags: false
